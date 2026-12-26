@@ -6,6 +6,7 @@ mod model;
 mod net;
 mod plugins;
 mod proto;
+mod quests;
 mod store;
 mod upload;
 mod ui;

@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc, Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc::UnboundedSender;
 use unsafe_libopus as opus;
@@ -16,33 +16,36 @@ pub const RATE: u32 = 48_000;
 /// 20 ms par canal.
 pub const FRAME: usize = 960;
 
-pub struct Encoder(*mut opus::OpusEncoder);
+pub struct Encoder(*mut opus::OpusEncoder, usize);
 unsafe impl Send for Encoder {}
 impl Encoder {
-    pub fn new() -> Option<Self> {
+    /// Voix en mono, son du PC en stéréo.
+    pub fn new(channels: usize) -> Option<Self> {
+        let (app, rate) =
+            if channels == 1 { (opus::OPUS_APPLICATION_VOIP, 64_000) } else { (opus::OPUS_APPLICATION_AUDIO, 128_000) };
         let mut err = 0;
         // SAFETY : paramètres valides ; le pointeur est vérifié puis libéré dans Drop.
         unsafe {
-            let e = opus::opus_encoder_create(RATE as i32, 1, opus::OPUS_APPLICATION_VOIP, &mut err);
+            let e = opus::opus_encoder_create(RATE as i32, channels as i32, app, &mut err);
             if e.is_null() || err != 0 {
                 return None;
             }
             for (k, v) in [
-                (opus::OPUS_SET_BITRATE_REQUEST, 64_000),
+                (opus::OPUS_SET_BITRATE_REQUEST, rate),
                 (opus::OPUS_SET_INBAND_FEC_REQUEST, 1),
                 (opus::OPUS_SET_PACKET_LOSS_PERC_REQUEST, 10),
             ] {
                 opus::opus_encoder_ctl_impl(e, k, opus::varargs!(v));
             }
-            Some(Self(e))
+            Some(Self(e, channels))
         }
     }
-    pub fn encode(&mut self, mono: &[f32]) -> Option<Vec<u8>> {
-        assert_eq!(mono.len(), FRAME);
+    pub fn encode(&mut self, pcm: &[f32]) -> Option<Vec<u8>> {
+        assert_eq!(pcm.len(), FRAME * self.1);
         let mut out = vec![0; 1500];
-        // SAFETY : `mono` contient FRAME échantillons et `out` la taille annoncée.
+        // SAFETY : `pcm` contient FRAME échantillons par canal et `out` la taille annoncée.
         let n = unsafe {
-            opus::opus_encode_float(self.0, mono.as_ptr(), FRAME as i32, out.as_mut_ptr(), out.len() as i32)
+            opus::opus_encode_float(self.0, pcm.as_ptr(), FRAME as i32, out.as_mut_ptr(), out.len() as i32)
         };
         out.truncate(usize::try_from(n).ok()?);
         Some(out)
@@ -86,15 +89,41 @@ impl Drop for Decoder {
 #[derive(Default)]
 pub struct Mixer {
     voices: HashMap<(u64, u32), Voice>,
+    /// Sons du soundboard en cours : personne, son, position, volume.
+    clips: Vec<(u64, Arc<Vec<f32>>, usize, f32)>,
 }
 #[derive(Default)]
 struct Voice {
     buf: VecDeque<f32>,
     playing: bool,
+    /// Plus petite réserve vue depuis `seen` échantillons.
+    low: usize,
+    seen: u32,
+}
+impl Voice {
+    /// Réserve jamais utilisée pendant une seconde : du retard inutile, qu'on retire en fondu.
+    fn trim(&mut self) {
+        self.low = self.low.min(self.buf.len());
+        self.seen += 1;
+        if self.seen < RATE {
+            return;
+        }
+        let extra = self.low.saturating_sub(FRAME * 2) & !1;
+        (self.low, self.seen) = (usize::MAX, 0);
+        const FADE: usize = 480;
+        if extra < FADE || self.buf.len() < extra + FADE {
+            return;
+        }
+        for i in 0..FADE {
+            let k = i as f32 / FADE as f32;
+            self.buf[extra + i] = self.buf[i] * (1.0 - k) + self.buf[extra + i] * k;
+        }
+        self.buf.drain(..extra);
+    }
 }
 impl Mixer {
     const START: usize = FRAME * 2 * 3;
-    const MAX: usize = FRAME * 2 * 20;
+    const MAX: usize = FRAME * 2 * 12;
 
     pub fn push(&mut self, key: (u64, u32), pcm: &[f32], volume: f32) {
         let v = self.voices.entry(key).or_default();
@@ -103,6 +132,16 @@ impl Mixer {
             // Trop de retard accumulé : on revient au direct.
             v.buf.drain(..v.buf.len() - Self::START);
         }
+    }
+    pub fn play(&mut self, user: u64, clip: Arc<Vec<f32>>, volume: f32) {
+        // Au plus huit à la fois : au-delà, ce n'est plus que du bruit.
+        if self.clips.len() < 8 {
+            self.clips.push((user, clip, 0, volume));
+        }
+    }
+    /// Fait taire les sons de cette personne.
+    pub fn hush(&mut self, user: u64) {
+        self.clips.retain(|c| c.0 != user);
     }
     pub fn remove_conn(&mut self, conn: u64) {
         self.voices.retain(|k, _| k.0 != conn);
@@ -115,24 +154,34 @@ impl Mixer {
         let mut out = [0.0; 2];
         for v in self.voices.values_mut() {
             v.playing = !v.buf.is_empty() && (v.playing || v.buf.len() >= Self::START);
-            if v.playing {
+            if !v.playing {
+                (v.low, v.seen) = (usize::MAX, 0);
+            } else {
+                v.trim();
                 out[0] += v.buf.pop_front().unwrap_or(0.0);
                 out[1] += v.buf.pop_front().unwrap_or(0.0);
             }
         }
+        self.clips.retain_mut(|(_, clip, at, volume)| {
+            let Some(s) = clip.get(*at..*at + 2) else { return false };
+            out[0] += s[0] * *volume;
+            out[1] += s[1] * *volume;
+            *at += 2;
+            true
+        });
         out.map(|s| s.clamp(-1.0, 1.0))
     }
 }
 
 /// Rééchantillonnage linéaire, un point à la fois.
-struct Resampler<const N: usize> {
+pub struct Resampler<const N: usize> {
     step: f64,
     pos: f64,
     a: [f32; N],
     b: [f32; N],
 }
 impl<const N: usize> Resampler<N> {
-    fn new(from: u32, to: u32) -> Self {
+    pub fn new(from: u32, to: u32) -> Self {
         Self { step: from as f64 / to as f64, pos: 0.0, a: [0.0; N], b: [0.0; N] }
     }
     fn at(&self) -> [f32; N] {
@@ -147,7 +196,7 @@ impl<const N: usize> Resampler<N> {
         self.pos += self.step;
         v
     }
-    fn push(&mut self, sample: [f32; N], mut sink: impl FnMut([f32; N])) {
+    pub fn push(&mut self, sample: [f32; N], mut sink: impl FnMut([f32; N])) {
         self.a = std::mem::replace(&mut self.b, sample);
         while self.pos < 1.0 {
             sink(self.at());
@@ -184,6 +233,7 @@ pub fn start(hub: Arc<Hub>, mic: Option<UnboundedSender<Ctl>>) -> AudioIo {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     std::thread::spawn(move || {
+        urgent();
         let _out = output(&hub).map_err(|e| hub.warn(format!("Sortie audio : {e}")));
         let (tx, rx) = mpsc::channel();
         let input = mic.is_some().then(|| input(&hub, tx));
@@ -196,27 +246,31 @@ pub fn start(hub: Arc<Hub>, mic: Option<UnboundedSender<Ctl>>) -> AudioIo {
             }
             return;
         };
-        let Some(mut enc) = Encoder::new() else { return hub.warn("Encodeur audio indisponible".into()) };
-        let mut rs = Resampler::<1>::new(rate, RATE);
-        let mut buf: Vec<f32> = vec![];
-        let mut gate = Gate::default();
+        let Some(mut enc) = Encoder::new(1) else { return hub.warn("Encodeur audio indisponible".into()) };
+        let mut mic_in = Mic::new(rate);
         while !flag.load(Relaxed) {
-            let Ok(chunk) = rx.recv_timeout(Duration::from_millis(200)) else { continue };
-            for s in chunk {
-                rs.push([s], |[v]| buf.push(v));
+            let Ok(first) = rx.recv_timeout(Duration::from_millis(200)) else { continue };
+            // Tout ce qui attend est lu d'un coup, pour voir un éventuel retard.
+            for (at, chunk) in std::iter::once(first).chain(rx.try_iter()) {
+                mic_in.add(at, &chunk);
             }
-            while buf.len() >= FRAME {
-                let frame: Vec<f32> = buf.drain(..FRAME).collect();
+            while let Some((frame, clock, at)) = mic_in.next() {
                 let level = db(&frame);
                 hub.set_mic_level(level);
                 let threshold = hub.config.lock().unwrap().gate;
                 let muted = hub.muted.load(Relaxed) || hub.deafened.load(Relaxed);
-                let msg = match gate.step(!muted && level > threshold) {
-                    GateState::Open => enc.encode(&frame).map(Ctl::Audio),
-                    GateState::Closing => Some(Ctl::AudioEnd),
+                let opus = match mic_in.gate.step(level > threshold, muted) {
+                    GateState::Open => enc.encode(&frame),
+                    GateState::Silence => Some(SILENCE.to_vec()),
+                    GateState::End => {
+                        if mic.send(Ctl::AudioEnd).is_err() {
+                            return;
+                        }
+                        None
+                    }
                     GateState::Closed => None,
                 };
-                if msg.is_some_and(|m| mic.send(m).is_err()) {
+                if opus.is_some_and(|opus| mic.send(Ctl::Audio { opus, clock, at }).is_err()) {
                     return;
                 }
             }
@@ -225,38 +279,89 @@ pub fn start(hub: Arc<Hub>, mic: Option<UnboundedSender<Ctl>>) -> AudioIo {
     AudioIo(stop)
 }
 
-fn db(frame: &[f32]) -> f32 {
+/// Passe devant l'encodage vidéo, qui occupe sinon tous les cœurs et retarde la voix.
+pub fn urgent() {
+    use windows::Win32::System::Threading::*;
+    // SAFETY : ne concerne que le thread qui appelle.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
+pub fn db(frame: &[f32]) -> f32 {
     let power = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
     10.0 * power.max(1e-10).log10()
 }
 
-/// Détection de voix : reste ouverte 300 ms après la dernière parole.
+pub const SILENCE: [u8; 3] = davey::OPUS_SILENCE_PACKET;
+
+/// Découpe le micro en trames de 20 ms, datées par leur position dans la prise de son.
+struct Mic {
+    rs: Resampler<1>,
+    buf: Vec<f32>,
+    /// Avance aussi pendant les silences : l'application d'en face prend sinon
+    /// chaque pause pour un retard du réseau, et retarde la voix d'autant.
+    clock: u32,
+    at: Instant,
+    gate: Gate,
+}
+impl Mic {
+    /// Au-delà, le son en attente est trop vieux : on revient au direct.
+    const MAX: usize = FRAME * 5;
+
+    fn new(rate: u32) -> Self {
+        Self { rs: Resampler::new(rate, RATE), buf: vec![], clock: 0, at: Instant::now(), gate: Gate::default() }
+    }
+    fn add(&mut self, at: Instant, chunk: &[f32]) {
+        for s in chunk {
+            self.rs.push([*s], |[v]| self.buf.push(v));
+        }
+        self.at = at;
+        if self.buf.len() > Self::MAX {
+            let old = self.buf.len() - FRAME;
+            self.buf.drain(..old);
+            self.clock = self.clock.wrapping_add(old as u32);
+        }
+    }
+    fn next(&mut self) -> Option<(Vec<f32>, u32, Instant)> {
+        if self.buf.len() < FRAME {
+            return None;
+        }
+        let clock = self.clock;
+        self.clock = clock.wrapping_add(FRAME as u32);
+        Some((self.buf.drain(..FRAME).collect(), clock, self.at))
+    }
+}
+
+/// Détection de voix : reste ouverte 300 ms après la dernière parole, puis
+/// envoie cinq trames de silence, au rythme normal, comme Discord le demande.
 #[derive(Default)]
-struct Gate {
+pub struct Gate {
     hold: u32,
 }
 #[derive(PartialEq, Debug)]
-enum GateState {
+pub enum GateState {
     Open,
-    Closing,
+    Silence,
+    End,
     Closed,
 }
 impl Gate {
-    fn step(&mut self, loud: bool) -> GateState {
-        if loud {
-            self.hold = 16;
+    const TAIL: u32 = 6;
+
+    pub fn step(&mut self, loud: bool, muted: bool) -> GateState {
+        if muted {
+            // Couper le micro doit être immédiat.
+            self.hold = self.hold.min(Self::TAIL);
+        } else if loud {
+            self.hold = Self::TAIL + 15;
         }
-        match self.hold {
-            0 => GateState::Closed,
-            1 => {
-                self.hold = 0;
-                GateState::Closing
-            }
-            _ => {
-                self.hold -= 1;
-                GateState::Open
-            }
-        }
+        let state = match self.hold {
+            0 => return GateState::Closed,
+            1 => GateState::End,
+            2..=Self::TAIL => GateState::Silence,
+            _ => GateState::Open,
+        };
+        self.hold -= 1;
+        state
     }
 }
 
@@ -294,18 +399,22 @@ fn output(hub: &Arc<Hub>) -> Stream {
     Ok(s)
 }
 
-fn input(hub: &Arc<Hub>, tx: mpsc::Sender<Vec<f32>>) -> Result<(cpal::Stream, u32), String> {
+fn input(hub: &Arc<Hub>, tx: mpsc::Sender<(Instant, Vec<f32>)>) -> Result<(cpal::Stream, u32), String> {
     let name = hub.config.lock().unwrap().input.clone();
     let dev = pick(true, &name).ok_or("aucun périphérique")?;
     let cfg = dev.default_input_config().map_err(|e| e.to_string())?;
     let (ch, rate) = (cfg.channels() as usize, cfg.sample_rate().0);
-    let e = hub.clone();
+    let (h, e) = (hub.clone(), hub.clone());
     let s = dev
         .build_input_stream(
             &cfg.into(),
-            move |data: &[f32], _: &_| {
+            move |data: &[f32], info: &cpal::InputCallbackInfo| {
+                let t = info.timestamp();
+                // Retard propre au micro (Bluetooth…) : noté, mais ce son reste du direct.
+                let age = t.callback.duration_since(&t.capture).unwrap_or_default();
+                h.mic_delay.store(age.as_millis() as u32, Relaxed);
                 let mono = data.chunks(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
-                let _ = tx.send(mono);
+                let _ = tx.send((Instant::now(), mono));
             },
             move |err| e.warn(format!("Micro : {err}")),
             None,
@@ -353,7 +462,7 @@ pub mod tests {
 
     #[test]
     fn opus_keeps_the_sound_even_with_a_lost_packet() {
-        let (mut enc, mut track) = (Encoder::new().unwrap(), Track::new().unwrap());
+        let (mut enc, mut track) = (Encoder::new(1).unwrap(), Track::new().unwrap());
         let mut pcm = vec![];
         for n in (0..20).filter(|n| *n != 10) {
             pcm.extend(track.feed(n as u16, &enc.encode(&tone(n)).unwrap()));
@@ -361,6 +470,61 @@ pub mod tests {
         assert_eq!(pcm.len(), 20 * FRAME * 2);
         assert!((db(&pcm[FRAME * 4..]) - -9.0).abs() < 2.0, "{}", db(&pcm));
         assert!(track.feed(5, &[0xF8, 0xFF, 0xFE]).is_empty(), "paquet en retard joué");
+    }
+
+    #[test]
+    fn mic_clock_follows_time_through_silence() {
+        let mut mic = Mic::new(RATE);
+        let (mut sent, mut frames) = (vec![], 0u32);
+        let mut run = |mic: &mut Mic, n: usize, loud: bool, muted: bool| {
+            for i in 0..n {
+                mic.add(Instant::now(), &if loud { tone(i) } else { vec![0.0; FRAME] });
+                while let Some((f, clock, _)) = mic.next() {
+                    assert_eq!(clock, frames * FRAME as u32);
+                    frames += 1;
+                    sent.push(mic.gate.step(db(&f) > -50.0, muted));
+                }
+            }
+            std::mem::take(&mut sent)
+        };
+        let count = |v: &[GateState], s: GateState| v.iter().filter(|x| **x == s).count();
+        assert_eq!(count(&run(&mut mic, 50, true, false), GateState::Open), 50);
+        let quiet = run(&mut mic, 150, false, false);
+        let all = [GateState::Open, GateState::Silence, GateState::End].map(|s| count(&quiet, s));
+        assert_eq!(all, [14, 5, 1]);
+        // Reprise pile après 3 s de silence, puis micro coupé en pleine parole.
+        assert_eq!(run(&mut mic, 1, true, false), [GateState::Open]);
+        assert_eq!(count(&run(&mut mic, 20, true, true), GateState::Open), 0);
+        // Une seconde de retard d'un coup : seule la dernière trame est gardée.
+        mic.add(Instant::now(), &vec![0.0; RATE as usize]);
+        assert_eq!(mic.next().unwrap().1, (frames * FRAME as u32) + RATE - FRAME as u32);
+        assert!(mic.next().is_none());
+    }
+
+    #[test]
+    fn mixer_gives_back_useless_delay() {
+        let mut m = Mixer::default();
+        // 200 ms arrivent d'un coup, puis le rythme redevient normal.
+        (0..10).for_each(|_| m.push((1, 1), &[0.1; FRAME * 2], 1.0));
+        for _ in 0..150 {
+            (0..FRAME).for_each(|_| assert!((m.next()[0] - 0.1).abs() < 0.001, "coupure audible"));
+            m.push((1, 1), &[0.1; FRAME * 2], 1.0);
+        }
+        let ms = m.voices[&(1, 1)].buf.len() / (FRAME * 2) * 20;
+        assert!(ms <= 60, "{ms} ms de retard gardés");
+    }
+
+    #[test]
+    fn clips_play_over_voices_and_can_be_hushed() {
+        let mut m = Mixer::default();
+        let clip = Arc::new(vec![0.4; 200]);
+        m.play(1, clip.clone(), 0.5);
+        m.play(2, clip, 1.0);
+        assert!((m.next()[0] - 0.6).abs() < 1e-6);
+        m.hush(2);
+        assert!((m.next()[1] - 0.2).abs() < 1e-6);
+        (0..200).for_each(|_| _ = m.next());
+        assert_eq!((m.next(), m.clips.len()), ([0.0; 2], 0));
     }
 
     #[test]

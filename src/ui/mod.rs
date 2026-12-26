@@ -1,19 +1,26 @@
 mod call;
 mod chat;
+mod edit;
 mod files;
+mod friends;
+mod invite;
 mod login;
 mod markdown;
 mod members;
+mod menu;
 mod profile;
+mod quests;
 mod reactions;
+mod search;
 mod settings;
+mod share;
 mod sidebar;
 mod widgets;
 
 use crate::{
     demo,
     model::*,
-    net::{self, Cmd, Ev},
+    net::{self, Cmd, Ev, Mod, QuestOp, Relate},
     plugins::{Badge, Outgoing, Plugins},
     store::Store,
     upload::Upload,
@@ -28,7 +35,6 @@ use std::{
 use tokio::sync::mpsc::UnboundedSender;
 use widgets::*;
 
-
 pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
@@ -36,13 +42,38 @@ pub fn bold() -> FontFamily {
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Account,
+    Profile,
     Extensions,
     Voice,
     About,
 }
 
+/// Pages affichées à la place d'une conversation.
+#[derive(PartialEq, Clone, Copy)]
+enum Page {
+    Friends,
+    Quests,
+}
+
 /// Actions demandées par l'affichage, appliquées une fois l'image dessinée.
 enum Action {
+    Ask(menu::Ask),
+    Moderate { guild: Id, user: User, op: Mod, reason: String },
+    Mention(Id),
+    MarkRead(Vec<Id>),
+    SaveVoice,
+    LoadInvite(String),
+    Join(String),
+    Page(Page),
+    Search,
+    /// Va à l'endroit choisi, quel que soit son serveur.
+    Go(search::Target),
+    Relate(Relate),
+    LoadQuests,
+    Quest(Id, QuestOp),
+    SaveProfile { user: serde_json::Value, profile: serde_json::Value },
+    /// Statut, puis texte personnalisé.
+    Status(String, String),
     Guild(Id),
     Open(Id),
     /// Ouvre un dossier de serveurs ou replie une catégorie.
@@ -90,7 +121,15 @@ pub struct App {
     login: login::Login,
     connecting: bool,
     status: String,
-    error: Option<(String, Instant)>,
+    /// Message en haut de l'écran ; vrai pour une bonne nouvelle.
+    notice: Option<(String, Instant, bool)>,
+    page: Option<Page>,
+    find: Option<search::Search>,
+    friends: friends::Friends,
+    invites: invite::Invites,
+    ask: Option<menu::Ask>,
+    quests: quests::Quests,
+    edit: edit::Edit,
     guild: Id,
     last_channel: HashMap<Id, Id>,
     composer: Composer,
@@ -148,7 +187,14 @@ impl App {
             login: Default::default(),
             connecting: false,
             status: String::new(),
-            error: None,
+            notice: None,
+            page: None,
+            find: None,
+            friends: Default::default(),
+            invites: Default::default(),
+            ask: None,
+            quests: Default::default(),
+            edit: Default::default(),
             guild: 0,
             last_channel: HashMap::new(),
             composer: Composer::default(),
@@ -182,7 +228,7 @@ impl App {
             click_step: 0,
         };
         if demo {
-            app.start_demo();
+            app.start_demo(&cc.egui_ctx);
         } else if let Some(t) = keychain().and_then(|k| k.get_password().ok()) {
             app.connect(t);
         } else {
@@ -191,7 +237,7 @@ impl App {
         app
     }
 
-    fn start_demo(&mut self) {
+    fn start_demo(&mut self, #[allow(unused)] ctx: &egui::Context) {
         self.store.handle("READY", &demo::ready(), &self.plugins);
         self.store.add_history(demo::GENERAL, &demo::history());
         for v in demo::profiles() {
@@ -216,16 +262,25 @@ impl App {
         }
         #[cfg(debug_assertions)]
         match std::env::var("FAULTCORD_VIEW").as_deref() {
+            Ok("amis") => self.apply(ctx, Action::Page(Page::Friends)),
+            Ok("attente") => {
+                self.apply(ctx, Action::Page(Page::Friends));
+                self.friends.view = friends::View::Pending;
+            }
+            Ok("quetes") => self.apply(ctx, Action::Page(Page::Quests)),
+            Ok("recherche") => self.find = Some(Default::default()),
+            Ok("monprofil") => self.settings = Some(Tab::Profile),
             Ok("extensions") => self.settings = Some(Tab::Extensions),
             Ok("profil") => self.profile = Some(self.store.me.clone()),
             Ok("fichiers") => self.demo_files(),
-            Ok("prive") => self.apply(Action::Guild(0)),
+            Ok("prive") => self.apply(ctx, Action::Guild(0)),
             Ok("cache") => self.open(demo::STAFF),
             Ok("voix") => self.settings = Some(Tab::Voice),
             Ok("appel") => self.demo_call(),
-            Ok("partage") => {
+            Ok("monpartage") => self.demo_call(),
+            Ok("partage" | "ecrans") => {
                 self.demo_call();
-                self.call_ui.open_picker();
+                self.apply(ctx, Action::PickShare);
             }
             _ => {}
         }
@@ -241,7 +296,10 @@ impl App {
         self.send(Cmd::Connect(token));
     }
     fn fail(&mut self, e: String) {
-        self.error = Some((e, Instant::now()));
+        self.notice = Some((e, Instant::now(), false));
+    }
+    fn say(&mut self, s: String) {
+        self.notice = Some((s, Instant::now(), true));
     }
     fn save_plugins(&mut self) {
         if let Err(e) = self.plugins.save() {
@@ -266,7 +324,17 @@ impl App {
                 }
                 Ev::MfaNeeded { ticket, instance } => self.login.ask_code(ticket, instance),
                 Ev::LoginFailed(e) => self.login.refused(e),
-                Ev::Voice(v) => self.call = v,
+                Ev::Voice(v) => {
+                    let id = |c: &Option<CallView>| c.as_ref().filter(|c| c.connected).map(|c| c.channel);
+                    if id(&self.call) != id(&v) {
+                        self.call_ui.since = id(&v).map(|_| Instant::now());
+                    }
+                    self.call = v;
+                }
+                Ev::Done(r) => match r {
+                    Ok(s) => self.say(s),
+                    Err(e) => self.fail(e),
+                },
                 Ev::AuthFailed => {
                     self.logout();
                     self.login.fail("Discord a refusé cette session. Reconnecte-toi.".into());
@@ -275,6 +343,7 @@ impl App {
                     self.store.handle(&t, &d, &self.plugins);
                     if t == "READY" {
                         self.connecting = false;
+                        self.announce();
                         self.profile_asked.clear();
                         // Nouvelle session : Discord a oublié ce que l'on suivait.
                         self.watched = None;
@@ -288,11 +357,31 @@ impl App {
                         if self.store.channels.get(&open).is_some_and(Channel::is_text) {
                             self.open(open);
                         }
+                    } else if t == "GUILD_CREATE" {
+                        self.finish_join();
+                    } else if t == "QUESTS_USER_STATUS_UPDATE" {
+                        let s = &d["user_status"];
+                        self.quest_state(id(&s["quest_id"]), s);
                     } else if t == "MESSAGE_CREATE" && id(&d["channel_id"]) == self.store.open {
                         self.ack();
                     }
                 }
                 Ev::Status(s) => self.status = s,
+                Ev::Invite(code, r) => self.invite_loaded(code, r),
+                Ev::Joined(code, r) => self.joined(code, r),
+                Ev::Asked(r) => self.asked(r),
+                Ev::DmOpened(v) => {
+                    self.store.handle("CHANNEL_CREATE", &v, &self.plugins);
+                    self.go(search::Target::Channel(id(&v["id"])));
+                }
+                Ev::MyProfile(r) => self.my_profile(r.map(|v| Profile::parse(&v))),
+                Ev::ProfileSaved(r) => self.profile_saved(r),
+                Ev::StatusSaved(r) => self.status_saved(r),
+                Ev::Quests(r) => {
+                    self.quests.loading = false;
+                    self.quests.all = Some(r.map(|v| crate::quests::Quest::list(&v)));
+                }
+                Ev::Quest { quest, op, result } => self.quest_done(quest, op, result),
                 Ev::Profile { user, data: Ok(v) } => {
                     self.store.profiles.insert(user, Profile::parse(&v));
                 }
@@ -365,6 +454,7 @@ impl App {
 
     fn open(&mut self, c: Id) {
         let Some(ch) = self.store.channels.get(&c) else { return };
+        self.page = None;
         if ch.is_voice() && self.store.can_view(ch) {
             self.send(Cmd::Voice(VoiceCmd::Join { guild: ch.guild, channel: c }));
         }
@@ -414,32 +504,85 @@ impl App {
         self.guild = 0;
         self.status.clear();
         self.login = Default::default();
+        self.page = None;
+        self.find = None;
+        self.friends = Default::default();
+        self.invites = Default::default();
+        self.ask = None;
+        self.quests = Default::default();
+        self.edit = Default::default();
         self.call = None;
         self.send(Cmd::StartQr);
     }
 
-    fn apply(&mut self, a: Action) {
+    /// Change de serveur (0 : messages privés) sans ouvrir de salon.
+    fn enter(&mut self, g: Id) {
+        if self.guild != g {
+            self.watched = None;
+        }
+        self.guild = g;
+        self.page = None;
+        if g != 0 {
+            self.send(Cmd::Subscribe(g));
+        }
+    }
+    /// Affiche un serveur sur son dernier salon ouvert.
+    fn show_guild(&mut self, g: Id) {
+        self.enter(g);
+        let c = self.last_channel.get(&g).copied().or_else(|| {
+            if g == 0 {
+                return self.store.dms().first().map(|c| c.id);
+            }
+            let all = self.store.guild_channels(g);
+            // Jamais un salon vocal : l'ouvrir ferait entrer dans l'appel.
+            all.iter().find(|c| c.is_text() && self.store.can_view(c)).map(|c| c.id)
+        });
+        match c {
+            Some(c) => self.open(c),
+            None => self.store.open = 0,
+        }
+    }
+    fn go(&mut self, t: search::Target) {
+        self.find = None;
+        self.settings = None;
+        self.profile = None;
+        match t {
+            search::Target::Guild(g) => self.show_guild(g),
+            search::Target::Channel(c) => {
+                let Some(guild) = self.store.channels.get(&c).map(|c| c.guild) else { return };
+                self.enter(guild);
+                self.open(c);
+            }
+            search::Target::User(u) => match self.store.dm_with(u) {
+                Some(c) => self.go(search::Target::Channel(c)),
+                None if self.demo => self.say("Mode démo : la conversation n'est pas créée.".into()),
+                None => self.send(Cmd::OpenDm(u)),
+            },
+        }
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, a: Action) {
         let channel = self.store.open;
         match a {
-            Action::Guild(g) => {
-                self.guild = g;
-                self.watched = None;
-                if g != 0 {
-                    self.send(Cmd::Subscribe(g));
-                }
-                let c = self.last_channel.get(&g).copied().or_else(|| {
-                    if g == 0 {
-                        return self.store.dms().first().map(|c| c.id);
-                    }
-                    let all = self.store.guild_channels(g);
-                    // Jamais un salon vocal : l'ouvrir ferait entrer dans l'appel.
-                    all.iter().find(|c| c.is_text() && self.store.can_view(c)).map(|c| c.id)
-                });
-                match c {
-                    Some(c) => self.open(c),
-                    None => self.store.open = 0,
+            Action::Guild(g) => self.show_guild(g),
+            Action::Page(p) => {
+                self.enter(0);
+                self.store.open = 0;
+                self.composer = Composer::default();
+                self.page = Some(p);
+                if p == Page::Quests {
+                    self.load_quests();
                 }
             }
+            Action::Search => self.find = Some(Default::default()),
+            Action::Go(t) => self.go(t),
+            Action::LoadInvite(code) => self.load_invite(&code),
+            Action::Join(code) => self.join(code),
+            Action::Relate(r) => self.relate(r),
+            Action::LoadQuests => self.load_quests(),
+            Action::Quest(q, op) => self.quest_op(q, op),
+            Action::SaveProfile { user, profile } => self.save_profile(user, profile),
+            Action::Status(status, text) => self.set_status(&status, &text),
             Action::Open(c) => self.open(c),
             Action::Toggle(k) => {
                 if !self.toggled.remove(&k) {
@@ -497,7 +640,10 @@ impl App {
                 self.fetch_profile(u.id);
                 self.profile = Some(u);
             }
-            Action::Settings(t) => self.settings = t,
+            Action::Settings(t) => {
+                self.settings = t;
+                self.profile = None;
+            }
             Action::Typing => {
                 if !self.plugins.block_typing()
                     && self.last_typing.is_none_or(|t| t.elapsed().as_secs() >= 8)
@@ -522,7 +668,19 @@ impl App {
             Action::Decline(c) => self.send(Cmd::StopRinging(c)),
             Action::Mute => self.toggle(false),
             Action::Deafen => self.toggle(true),
-            Action::PickShare => self.call_ui.open_picker(),
+            Action::PickShare => self.call_ui.picker = Some(share::Picker::open(ctx, self.demo)),
+            Action::Ask(a) => self.ask = Some(a),
+            Action::Moderate { guild, user, op, reason } => self.moderate(guild, user, op, reason),
+            Action::Mention(u) => {
+                let t = &mut self.composer.text;
+                if !t.is_empty() && !t.ends_with(' ') {
+                    t.push(' ');
+                }
+                t.push_str(&format!("<@{u}> "));
+                self.composer.focus = true;
+            }
+            Action::MarkRead(all) => self.mark_read(all),
+            Action::SaveVoice => self.save_voice(),
         }
     }
 
@@ -593,19 +751,34 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
         let Some((_, start, _)) = &self.shot else { return };
         let Ok(click) = std::env::var("FAULTCORD_CLICK") else { return };
-        let p: Vec<&str> = click.split(',').collect();
-        let pos = egui::pos2(p[0].parse().unwrap(), p[1].parse().unwrap());
-        let button =
-            if p[2] == "right" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
         if start.elapsed().as_millis() < 2000 {
             return;
         }
         self.click_step += 1;
-        if self.click_step == 1 {
-            raw.events.push(egui::Event::PointerMoved(pos));
-        } else if self.click_step == 4 || self.click_step == 6 {
-            let (pressed, modifiers) = (self.click_step == 4, Default::default());
-            raw.events.push(egui::Event::PointerButton { pos, button, pressed, modifiers });
+        // Plusieurs clics séparés par « ; », toutes les 40 images ; `move` survole seulement.
+        for (i, one) in click.split(';').enumerate() {
+            let step = self.click_step.wrapping_sub(i as u32 * 40);
+            let p: Vec<&str> = one.split(',').collect();
+            let pos = egui::pos2(p[0].parse().unwrap(), p[1].parse().unwrap());
+            let button =
+                if p[2] == "right" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+            if step == 1 {
+                raw.events.push(egui::Event::PointerMoved(pos));
+            } else if (step == 4 || step == 6) && p[2] != "move" {
+                let (pressed, modifiers) = (step == 4, Default::default());
+                raw.events.push(egui::Event::PointerButton { pos, button, pressed, modifiers });
+            }
+        }
+        // `FAULTCORD_TYPE=texte` : Ctrl+K, le texte, puis Entrée.
+        let Ok(typed) = std::env::var("FAULTCORD_TYPE") else { return };
+        let mut key = |key, modifiers| {
+            raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers })
+        };
+        match self.click_step {
+            10 => key(egui::Key::K, egui::Modifiers { ctrl: true, command: true, ..Default::default() }),
+            14 => raw.events.push(egui::Event::Text(typed)),
+            18 => key(egui::Key::Enter, Default::default()),
+            _ => {}
         }
     }
 
@@ -621,6 +794,7 @@ impl eframe::App for App {
             return self.login_screen(ctx);
         }
         let mut actions = vec![];
+        self.search_keys(ctx, &mut actions);
         if !self.status.is_empty() {
             egui::TopBottomPanel::top("etat")
                 .frame(egui::Frame::new().fill(Color32::from_rgb(150, 100, 20)).inner_margin(6))
@@ -631,24 +805,32 @@ impl eframe::App for App {
         } else {
             self.collect_files(ctx);
             self.sidebar(ctx, &mut actions);
-            self.chat(ctx, &mut actions);
+            match self.page {
+                Some(Page::Friends) => self.friends_page(ctx, &mut actions),
+                Some(Page::Quests) => self.quests_page(ctx, &mut actions),
+                None => self.chat(ctx, &mut actions),
+            }
         }
-        self.profile_window(ctx);
+        self.profile_window(ctx, &mut actions);
         self.emoji_window(ctx, &mut actions);
         self.call_windows(ctx, &mut actions);
-        if let Some((e, at)) = &self.error {
+        self.search_window(ctx, &mut actions);
+        self.catch_links(ctx);
+        self.invite_window(ctx, &mut actions);
+        self.ask_window(ctx, &mut actions);
+        if let Some((e, at, good)) = &self.notice {
             egui::Area::new("erreur".into())
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 16.0])
                 .order(egui::Order::Tooltip)
                 .show(ctx, |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(140, 40, 45))
+                        .fill(if *good { Color32::from_rgb(30, 110, 65) } else { Color32::from_rgb(140, 40, 45) })
                         .corner_radius(6)
                         .inner_margin(10)
                         .show(ui, |ui| ui.colored_label(Color32::WHITE, e));
                 });
             if at.elapsed().as_secs() >= 6 {
-                self.error = None;
+                self.notice = None;
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_secs(1));
             }
@@ -656,7 +838,7 @@ impl eframe::App for App {
         if actions.iter().any(|a| matches!(a, Action::Profile(_))) {
             self.profile_at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
         }
-        actions.into_iter().for_each(|a| self.apply(a));
+        actions.into_iter().for_each(|a| self.apply(ctx, a));
     }
 }
 

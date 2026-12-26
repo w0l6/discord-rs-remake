@@ -10,7 +10,7 @@ impl App {
         }
     }
 
-    pub(super) fn profile_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn profile_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let Some(u) = self.profile.clone() else { return };
         let screen = ctx.screen_rect().shrink(8.0);
         // À côté de l'endroit cliqué, sans recouvrir la liste des salons.
@@ -30,7 +30,7 @@ impl App {
                         ui.set_width(340.0);
                         let max = screen.height().min(680.0);
                         let scroll = egui::ScrollArea::vertical().max_height(max).min_scrolled_height(max);
-                        scroll.show(ui, |ui| self.profile_card(ui, &u, theme.card));
+                        scroll.show(ui, |ui| self.profile_card(ui, &u, self.store.profiles.get(&u.id), theme.card, Some(actions)));
                     });
                 });
             });
@@ -40,7 +40,7 @@ impl App {
     }
 
     /// Colonne de droite d'une conversation privée.
-    pub(super) fn profile_side(&mut self, ctx: &egui::Context, u: &User) {
+    pub(super) fn profile_side(&mut self, ctx: &egui::Context, u: &User, actions: &mut Vec<Action>) {
         self.fetch_profile(u.id);
         let theme = match self.store.profiles.get(&u.id).and_then(|p| p.theme) {
             Some(t) => card_palette(Some(t)),
@@ -53,14 +53,22 @@ impl App {
             .frame(egui::Frame::new().fill(theme.card))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    with_palette(theme, || self.profile_card(ui, u, theme.card));
+                    with_palette(theme, || self.profile_card(ui, u, self.store.profiles.get(&u.id), theme.card, Some(actions)));
                 });
             });
     }
 
-    fn profile_card(&self, ui: &mut Ui, basic: &User, back: Color32) {
+    /// `actions` absent : simple aperçu, sans boutons.
+    pub(super) fn profile_card(
+        &self,
+        ui: &mut Ui,
+        basic: &User,
+        full: Option<&Profile>,
+        back: Color32,
+        actions: Option<&mut Vec<Action>>,
+    ) {
         adopt_palette(ui);
-        let full = self.store.profiles.get(&basic.id);
+        let preview = actions.is_none();
         let u = full.map_or(basic, |p| &p.user);
         let width = ui.available_width();
         let has_banner = full.is_some_and(|p| p.banner.is_some());
@@ -69,14 +77,7 @@ impl App {
         let radius = egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 };
         ui.painter().rect_filled(banner, radius, rgb(full.and_then(|p| p.color).unwrap_or(0x5865f2)));
         if let Some(url) = full.and_then(|p| p.banner.clone()) {
-            let mut img = egui::Image::new(url).corner_radius(radius).show_loading_spinner(false);
-            // Recadre l'image au centre plutôt que de l'étirer.
-            if let Some(size) = img.load_for_size(ui.ctx(), banner.size()).ok().and_then(|t| t.size()) {
-                let k = (banner.width() / size.x).max(banner.height() / size.y);
-                let part = banner.size() / (size * k);
-                img = img.uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), part));
-            }
-            img.maintain_aspect_ratio(false).paint_at(ui, banner);
+            cover(ui, url, banner, radius);
         }
         let face = egui::Rect::from_min_size(banner.left_bottom() + egui::vec2(16.0, -42.0), egui::vec2(80.0, 80.0));
         ui.painter().circle_filled(face.center(), 46.0, back);
@@ -129,8 +130,15 @@ impl App {
                 ui.add_space(8.0);
                 markdown::show(ui, &p.bio, None, |s| self.mention(s, None));
             }
+            if let Some(actions) = actions {
+                ui.add_space(8.0);
+                self.bond_buttons(ui, u, actions);
+            }
             heading(ui, "Membre depuis");
             ui.label(RichText::new(long_date(u.id)).size(14.0));
+            if preview {
+                return;
+            }
             self.roles(ui, u.id);
             let Some(p) = full else { return };
             if !p.accounts.is_empty() {

@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{atomic::AtomicBool, Arc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::{TcpListener, UdpSocket},
@@ -34,6 +34,9 @@ fn bin(op: u8, body: &[u8]) -> Ws {
 
 /// `users[i]` reçoit les SSRC `100*(i+1)` (audio), +1 (vidéo), +2 (rtx).
 async fn server(users: [u64; 2], drop_every: usize) -> String {
+    watched_server(users, drop_every, unbounded_channel().0).await
+}
+async fn watched_server(users: [u64; 2], drop_every: usize, seen: UnboundedSender<(Instant, u32)>) -> String {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", tcp.local_addr().unwrap());
     let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -90,6 +93,9 @@ async fn server(users: [u64; 2], drop_every: usize) -> String {
                 raw.to_vec()
             } else if let Some(p) = open.open_rtp(raw) {
                 count += 1;
+                if p.pt == OPUS_PT {
+                    let _ = seen.send((Instant::now(), p.ts));
+                }
                 if p.pt == H264_PT && drop_every > 0 && count % drop_every == 0 {
                     continue;
                 }
@@ -208,6 +214,46 @@ async fn wait_private(c: &mut Client) {
     timeout(Duration::from_secs(10), wait).await.expect("chiffrement jamais actif");
 }
 
+fn speech(enc: &mut audio::Encoder, n: usize) -> Ctl {
+    let opus = enc.encode(&audio::tests::tone(n)).unwrap();
+    Ctl::Audio { opus, clock: (n * audio::FRAME) as u32, at: Instant::now() }
+}
+
+/// Retard que l'application d'en face croit voir : écart entre l'arrivée des
+/// paquets et leur horodatage. C'est lui qui règle sa réserve de son.
+#[tokio::test(flavor = "multi_thread")]
+async fn pauses_do_not_look_like_delay() {
+    let (tx, mut seen) = unbounded_channel();
+    let url = watched_server([11, 22], 0, tx).await;
+    let mut a = client(&url, 11, Role::Call);
+    let mut opus = audio::Encoder::new(1).unwrap();
+    // Parole captée avant que l'appel soit prêt : elle ne doit pas partir en rafale.
+    let old = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    for _ in 0..50 {
+        a.ctl.send(Ctl::Audio { opus: vec![1, 2, 3], clock: 0, at: old }).ok().unwrap();
+    }
+    sleep(Duration::from_millis(200)).await;
+    let mut b = client(&url, 22, Role::Call);
+    wait_private(&mut a).await;
+    wait_private(&mut b).await;
+    let start = Instant::now();
+    for n in (0..25).chain(125..150) {
+        sleep((Duration::from_millis(20) * n as u32).saturating_sub(start.elapsed())).await;
+        a.ctl.send(speech(&mut opus, n)).ok().unwrap();
+    }
+    sleep(Duration::from_millis(100)).await;
+    let mut late = vec![];
+    let mut first = None;
+    while let Ok((at, ts)) = seen.try_recv() {
+        let (t0, ts0) = *first.get_or_insert((at, ts));
+        late.push((at - t0).as_secs_f64() * 1000.0 - ts.wrapping_sub(ts0) as i32 as f64 / 48.0);
+    }
+    assert!(late.len() == 50, "{} paquets reçus", late.len());
+    let spread = late.iter().fold(f64::MIN, |a, b| a.max(*b)) - late.iter().fold(f64::MAX, |a, b| a.min(*b));
+    println!("retard apparent après 2 s de pause : {spread:.0} ms");
+    assert!(spread < 100.0, "{spread:.0} ms");
+}
+
 async fn exchange(role: Role, viewer: Role, drop_every: usize) {
     let url = server([11, 22], drop_every).await;
     let mut a = client(&url, 11, role);
@@ -217,14 +263,14 @@ async fn exchange(role: Role, viewer: Role, drop_every: usize) {
     wait_private(&mut a).await;
     wait_private(&mut b).await;
 
-    let mut opus = audio::Encoder::new().unwrap();
+    let mut opus = audio::Encoder::new(1).unwrap();
     let mut h264 = video::encoder(2_000_000, 30).unwrap();
     let yuv = video::to_i420(&video::tests::picture(640, 360), 640, 360);
     a.ctl.send(Ctl::VideoOn { w: 640, h: 360, bitrate: 2_000_000, fps: 30 }).ok().unwrap();
     let key = Key { stream: role != Role::Call, user: 11 };
     let (mut heard, mut shown) = (false, 0);
     for n in 0..150 {
-        a.ctl.send(Ctl::Audio(opus.encode(&audio::tests::tone(n)).unwrap())).ok().unwrap();
+        a.ctl.send(speech(&mut opus, n)).ok().unwrap();
         if a.force_key.swap(false, std::sync::atomic::Ordering::Relaxed) {
             h264.force_intra_frame();
         }
@@ -341,16 +387,21 @@ async fn real_screen_and_speakers() {
 #[test]
 #[ignore]
 fn encoding_speed() {
-    for (w, h) in [(1280, 720), (1920, 1080)] {
-        let mut raw = video::tests::picture(1920, 1080);
+    for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440)] {
+        let mut raw = video::tests::picture(2560, 1440);
         let mut enc = video::encoder(6_000_000, 60).unwrap();
-        let start = std::time::Instant::now();
+        let (mut convert, mut encode) = (Duration::ZERO, Duration::ZERO);
         for n in 0..60 {
             // Une bande qui défile, pour que l'encodeur ait du travail.
-            let row = 1920 * 4 * (n * 16);
-            raw.data[row..row + 1920 * 4 * 16].iter_mut().enumerate().for_each(|(i, b)| *b = (i * 31 % 251) as u8);
-            let _ = enc.encode(&video::to_i420(&raw, w, h)).unwrap().to_vec();
+            let row = 2560 * 4 * (n * 16);
+            raw.data[row..row + 2560 * 4 * 16].iter_mut().enumerate().for_each(|(i, b)| *b = (i * 31 % 251) as u8);
+            let t = std::time::Instant::now();
+            let yuv = video::to_i420(&raw, w, h);
+            convert += t.elapsed();
+            let t = std::time::Instant::now();
+            let _ = enc.encode(&yuv).unwrap().to_vec();
+            encode += t.elapsed();
         }
-        println!("{h}p : {:?} par image", start.elapsed() / 60);
+        println!("{h}p : conversion {:?}, encodage {:?} par image", convert / 60, encode / 60);
     }
 }

@@ -37,9 +37,16 @@ impl App {
                             });
                     });
                 let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), egui::Sense::hover());
-                let title = self.store.guilds.get(&self.guild).map_or("Messages privés", |g| &g.name);
-                let g = line(ui, title, 16.0, true, pal().strong, head.width() - 32.0);
-                put_line(ui.painter(), head.left() + 16.0, head.center().y, g);
+                if let Some(guild) = self.store.guilds.get(&self.guild) {
+                    let g = line(ui, &guild.name, 16.0, true, pal().strong, head.width() - 32.0);
+                    put_line(ui.painter(), head.left() + 16.0, head.center().y, g);
+                } else {
+                    let b = egui::Button::new(RichText::new("Rechercher (Ctrl+K)").size(13.5).color(pal().muted));
+                    let b = ui.put(head.shrink2(vec2(10.0, 8.0)), b);
+                    if b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        actions.push(Action::Search);
+                    }
+                }
                 ui.painter().hline(head.x_range(), head.bottom(), (1.0, pal().line));
                 egui::ScrollArea::vertical().id_salt(self.guild).auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -59,7 +66,7 @@ impl App {
     fn rail(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.add_space(4.0);
-        let dm_mentions = self.store.activity(0).1;
+        let dm_mentions = self.store.activity(0).1 + self.store.bonded(Bond::Incoming).len() as u64;
         let (rect, r) = slot(ui, self.guild == 0, false, dm_mentions, |ui, rect, active| {
             ui.painter().rect_filled(rect, 14.0, if active { ACCENT } else { pal().select });
             let color = if active { Color32::WHITE } else { pal().text };
@@ -83,6 +90,7 @@ impl App {
         let Some(g) = self.store.guilds.get(&g) else { return };
         let (unread, mentions) = self.store.activity(g.id);
         let (_, r) = slot(ui, self.guild == g.id, unread, mentions, |ui, rect, active| guild_icon(ui, rect, g, active));
+        self.guild_menu(&r, g, actions);
         if r.on_hover_text(&g.name).clicked() {
             actions.push(Action::Guild(g.id));
         }
@@ -150,6 +158,25 @@ impl App {
     }
 
     fn dm_list(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        for (page, s, name) in [(Page::Friends, ic::PEOPLE, "Amis"), (Page::Quests, ic::TROPHY, "Quêtes")] {
+            let on = self.page == Some(page);
+            let (rect, r) = row(ui, 40.0, on, name);
+            let color = if on || r.hovered() { pal().strong } else { pal().muted };
+            paint_icon(ui.painter(), rect.left_center() + vec2(24.0, 0.0), s, 17.0, color);
+            put_line(ui.painter(), rect.left() + 48.0, rect.center().y, line(ui, name, 15.0, on, color, 150.0));
+            let asks = self.store.bonded(Bond::Incoming).len() as u64;
+            if page == Page::Friends && asks > 0 {
+                count(ui.painter(), rect.right_center() - vec2(8.0, 0.0), asks, None);
+            }
+            if r.clicked() {
+                actions.push(Action::Page(page));
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            heading(ui, "Messages privés");
+        });
+        ui.add_space(4.0);
         let all = self.store.dms();
         if all.is_empty() {
             ui.horizontal(|ui| {
@@ -199,6 +226,10 @@ impl App {
             }
             if r.clicked() {
                 actions.push(Action::Open(c.id));
+            }
+            match single {
+                Some(u) => self.person_menu(&r, u, 0, false, actions),
+                None => self.channel_menu(&r, c, actions),
             }
         }
     }
@@ -275,6 +306,7 @@ impl App {
         if r.clicked() {
             actions.push(Action::Open(c.id));
         }
+        self.channel_menu(&r, c, actions);
     }
 }
 
@@ -307,7 +339,7 @@ fn slot(
     (rect, r.on_hover_cursor(egui::CursorIcon::PointingHand))
 }
 
-fn guild_icon(ui: &mut Ui, rect: Rect, g: &Guild, active: bool) {
+pub fn guild_icon(ui: &mut Ui, rect: Rect, g: &Guild, active: bool) {
     let radius = (rect.width() * 0.32) as u8;
     match g.icon_url() {
         Some(url) => {

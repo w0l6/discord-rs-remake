@@ -49,11 +49,19 @@ pub fn ready() -> Value {
     let g = GUILD.to_string();
     json!({
         "user": user(ME, "moi", "Moi", 0),
+        "user_settings_proto": "WgoKCAoGb25saW5l",
         "user_settings": {"guild_folders": [
             {"guild_ids": [g], "id": null},
             {"guild_ids": [(5001u64 << 22).to_string(), (5002u64 << 22).to_string(), (5003u64 << 22).to_string()],
              "id": 7, "name": "Jeux", "color": 0x23a55a},
             {"guild_ids": [(5004u64 << 22).to_string()], "id": null}]},
+        "relationships": [
+            {"id": LEA.to_string(), "type": 1, "nickname": null, "user": lea()},
+            {"id": TOM.to_string(), "type": 1, "nickname": "Tomtom", "user": tom()},
+            {"id": (6001u64 << 22).to_string(), "type": 1, "user": user(6001 << 22, "nina", "Nina", 0)},
+            {"id": (6002u64 << 22).to_string(), "type": 3, "user": user(6002 << 22, "zoe.b", "Zoé", 0)},
+            {"id": (6003u64 << 22).to_string(), "type": 4, "user": user(6003 << 22, "max99", "Max", 0)},
+            {"id": (6004u64 << 22).to_string(), "type": 2, "user": user(6004 << 22, "spam", "Spam", 0)}],
         "presences": [
             {"user": {"id": LEA.to_string()}, "status": "dnd",
              "activities": [{"type": 4, "state": "En plein code", "emoji": {"name": "🦀"}}]},
@@ -65,8 +73,9 @@ pub fn ready() -> Value {
             "id": g, "name": "Serveur démo", "owner_id": LEA.to_string(),
             "roles": [{"id": g, "name": "@everyone", "permissions": "33856"},
                       {"id": STAFF_ROLE.to_string(), "name": "Modération", "permissions": "0"},
+                      {"id": (2003u64 << 22).to_string(), "name": "Gardien", "position": 3, "permissions": "1099540987910"},
                       {"id": (2002u64 << 22).to_string(), "name": "Rustacé", "color": 0xe67e22, "position": 2, "permissions": "0"}],
-            "members": [{"user": {"id": ME.to_string()}, "roles": []}, {"user": lea(), "roles": [(2002u64 << 22).to_string()]}, {"user": tom()}],
+            "members": [{"user": {"id": ME.to_string()}, "roles": [(2003u64 << 22).to_string()]}, {"user": lea(), "roles": [(2002u64 << 22).to_string()]}, {"user": tom()}],
             "voice_states": [
                 {"user_id": LEA.to_string(), "channel_id": VOICE.to_string(), "self_video": true},
                 {"user_id": TOM.to_string(), "channel_id": VOICE.to_string(), "self_mute": true, "self_stream": true}],
@@ -87,6 +96,30 @@ pub fn ready() -> Value {
     })
 }
 
+/// Quatre quêtes, dont une expirée.
+pub fn quests() -> Value {
+    let quest = |n: u64, game: &str, task: &str, end: &str, status: Value| {
+        json!({"id": n.to_string(), "user_status": status, "config": {
+            "expires_at": end, "colors": {"primary": "#3c45a5"}, "assets": {"hero": "hero.jpg"},
+            "messages": {"quest_name": format!("Quête {game}"), "game_title": game, "game_publisher": "Studio démo"},
+            "task_config_v2": {"join_operator": "or", "tasks": {task: {"target": 900}}},
+            "rewards_config": {"platforms": [0], "rewards": [{"type": 4, "messages": {"name": "700 Orbes"}}]}}})
+    };
+    let now = json!("2026-12-20T10:00:00+00:00");
+    json!({"quests": [
+        quest(1, "Neuf", "WATCH_VIDEO", "2099-01-03T00:00:00+00:00", Value::Null),
+        quest(2, "En cours", "PLAY_ON_DESKTOP", "2099-01-02T00:00:00+00:00",
+              json!({"enrolled_at": now, "progress": {"PLAY_ON_DESKTOP": {"value": 360}}})),
+        quest(3, "Terminé", "PLAY_ON_DESKTOP", "2099-01-01T00:00:00+00:00",
+              json!({"enrolled_at": now, "completed_at": now, "progress": {"PLAY_ON_DESKTOP": {"value": 900}}})),
+        quest(4, "Expiré", "PLAY_ON_DESKTOP", "2020-01-01T00:00:00+00:00", Value::Null)]})
+}
+
+pub fn invite() -> Value {
+    json!({"guild": {"id": "77", "name": "Les Rustacés", "icon": null, "description": "On parle de Rust et de crabes."},
+           "inviter": lea(), "approximate_member_count": 12_480, "approximate_presence_count": 1_302})
+}
+
 pub fn history() -> Vec<Value> {
     let mut reply = msg(5, user(ME, "moi", "Moi", 0), "Oui, avec `egui` et **zéro** Electron");
     reply["referenced_message"] = msg(4, tom(), "C'est vraiment du Rust natif ?");
@@ -96,7 +129,7 @@ pub fn history() -> Vec<Value> {
     vec![
         hello,
         msg(2, lea(), "Vous avez testé **FaultCord** ? Le code : https://www.rust-lang.org/"),
-        msg(3, tom(), "Rendez-vous à 20h"),
+        msg(3, tom(), "Rendez-vous à 20h https://discord.gg/demo"),
         msg(4, tom(), "C'est vraiment du Rust natif ?"),
         reply,
         msg(6, tom(), "Oups, je vais supprimer ce message"),
@@ -104,7 +137,7 @@ pub fn history() -> Vec<Value> {
 }
 
 pub fn live_events() -> Vec<(&'static str, Value)> {
-    let mut edit = msg(3, tom(), "Rendez-vous à 21h");
+    let mut edit = msg(3, tom(), "Rendez-vous à 21h https://discord.gg/demo");
     edit["edited_timestamp"] = json!("2026-12-26T16:10:00Z");
     let member = |user: Value, roles: Value, status: &str| {
         let activities = if status == "dnd" { json!([{"type": 4, "state": "En plein code"}]) } else { json!([]) };

@@ -15,7 +15,7 @@ impl App {
         });
         let single = c.recipients.first().filter(|_| c.kind == 1).cloned();
         if let Some(u) = single.filter(|_| ctx.screen_rect().width() >= 1100.0) {
-            self.profile_side(ctx, &u);
+            self.profile_side(ctx, &u, actions);
         }
         if !self.store.can_view(&c) {
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.hidden_channel(ui, &c));
@@ -76,6 +76,9 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(12.0);
+                if icon_button(ui, ic::SEARCH, pal().muted, false, "Aller à… (Ctrl+K)").clicked() {
+                    actions.push(Action::Search);
+                }
                 if self.has_members(c) && ui.ctx().screen_rect().width() >= members::MEMBERS_MIN_WIDTH {
                     let (tip, color) = if self.hide_members {
                         ("Afficher les membres", pal().muted)
@@ -252,16 +255,28 @@ impl App {
                         });
                     }
                 }
+                let masked = |m: &Message| self.store.is_masked(m.author.id) && !self.toggled.contains(&m.id);
                 let mut prev: Option<&Message> = None;
                 for m in msgs.values() {
                     let new_day = prev.is_none_or(|p| local(p.id).date_naive() != local(m.id).date_naive());
                     if new_day {
                         day(ui, m.id);
                     }
+                    if masked(m) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(72.0);
+                            ui.label(RichText::new("Message masqué").size(13.0).color(pal().muted));
+                            if ui.link(RichText::new("Afficher").size(13.0)).clicked() {
+                                actions.push(Action::Toggle(m.id));
+                            }
+                        });
+                        prev = Some(m);
+                        continue;
+                    }
                     // Messages rapprochés du même auteur : un seul en-tête.
                     let grouped = !new_day
                         && m.reply.is_none()
-                        && prev.is_some_and(|p| system_text(p.kind).is_none())
+                        && prev.is_some_and(|p| system_text(p.kind).is_none() && !masked(p))
                         && system_text(m.kind).is_none()
                         && prev.is_some_and(|p| {
                             p.author.id == m.author.id && snowflake_ms(m.id) - snowflake_ms(p.id) < 420_000
@@ -281,6 +296,8 @@ impl App {
         let tint = m.deleted.then_some(RED);
         let (name, color) = self.store.look(guild, &m.author);
         let name = m.nick.clone().unwrap_or(name);
+        // Le clic droit sur la photo ou le pseudo ouvre le menu de la personne, pas celui du message.
+        let on_person = std::cell::Cell::new(false);
         let back = ui.painter().add(egui::Shape::Noop);
         let system = system_text(m.kind);
         let inner = egui::Frame::new()
@@ -313,15 +330,21 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 16.0;
                     if grouped {
                         ui.add_space(56.0);
-                    } else if avatar(ui, &m.author, 40.0).clicked() {
-                        actions.push(Action::Profile(m.author.clone()));
+                    } else {
+                        let r = avatar(ui, &m.author, 40.0);
+                        on_person.set(on_person.get() || r.contains_pointer());
+                        self.person_menu(&r, &m.author, guild, false, actions);
+                        if r.clicked() {
+                            actions.push(Action::Profile(m.author.clone()));
+                        }
                     }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
                         if !grouped {
-                            self.header(ui, m, &name, color, actions);
+                            let on_name = self.header(ui, m, &name, color, guild, actions);
+                            on_person.set(on_person.get() || on_name);
                         }
-                        self.body(ui, m, tint);
+                        self.body(ui, m, tint, actions);
                         self.reactions(ui, m, actions);
                     });
                 });
@@ -353,11 +376,13 @@ impl App {
         }
         // Pas de clic capté sur toute la ligne : il volerait ceux des liens et avatars.
         let r = ui.interact(r.rect, ui.id().with(m.id), egui::Sense::hover());
-        let open = r.contains_pointer() && ui.input(|i| i.pointer.secondary_clicked());
+        let open = r.contains_pointer() && !on_person.get() && ui.input(|i| i.pointer.secondary_clicked());
         let menu = egui::Popup::menu(&r)
             .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
             .at_pointer_fixed();
         menu.show(|ui| {
+            ui.set_width(210.0);
+            ui.spacing_mut().button_padding.y = 4.0;
             let mut item = |ui: &mut Ui, label: &str, a: Action| {
                 if ui.button(label).clicked() {
                     actions.push(a);
@@ -375,9 +400,15 @@ impl App {
                     item(ui, "Supprimer", Action::Delete(m.id));
                 }
             }
-            if ui.button("Copier le texte").clicked() {
+            if menu::item(ui, "Copier le texte") {
                 ui.ctx().copy_text(m.content.clone());
-                ui.close();
+            }
+            if menu::item(ui, "Copier le lien du message") {
+                let place = if guild == 0 { "@me".to_owned() } else { guild.to_string() };
+                ui.ctx().copy_text(format!("https://discord.com/channels/{place}/{}/{}", m.channel, m.id));
+            }
+            if menu::item(ui, "Copier l'identifiant") {
+                ui.ctx().copy_text(m.id.to_string());
             }
         });
     }
@@ -415,23 +446,25 @@ impl App {
         }
     }
 
-    fn header(&self, ui: &mut Ui, m: &Message, name: &str, color: Option<u32>, actions: &mut Vec<Action>) {
+    /// Renvoie vrai si la souris est sur le pseudo.
+    fn header(&self, ui: &mut Ui, m: &Message, name: &str, color: Option<u32>, guild: Id, actions: &mut Vec<Action>) -> bool {
         ui.horizontal(|ui| {
             let name = self.plugins.display_name(&m.author, name);
             let color = color.map_or(pal().strong, readable);
             let label = egui::Label::new(RichText::new(name).family(bold()).color(color)).sense(egui::Sense::click());
-            if ui.add(label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            let r = ui.add(label).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r.clicked() {
                 actions.push(Action::Profile(m.author.clone()));
             }
+            self.person_menu(&r, &m.author, guild, false, actions);
             guild_tag(ui, &m.author);
             if m.author.bot {
                 ui.label(RichText::new(" APP ").size(11.0).color(Color32::WHITE).background_color(ACCENT));
             }
-            for b in self.plugins.badges(&m.author, self.store.me.id) {
-                ui.add(egui::Image::new(b.icon).fit_to_exact_size(egui::vec2(16.0, 16.0))).on_hover_text(b.name);
-            }
             ui.label(RichText::new(when(m.id)).size(12.0).color(pal().muted));
-        });
+            r.contains_pointer()
+        })
+        .inner
     }
 
     /// Texte affiché pour une mention.
@@ -450,7 +483,7 @@ impl App {
         }
     }
 
-    fn body(&self, ui: &mut Ui, m: &Message, tint: Option<Color32>) {
+    fn body(&self, ui: &mut Ui, m: &Message, tint: Option<Color32>, actions: &mut Vec<Action>) {
         let name = |s: &Seg| self.mention(s, Some(m));
         for old in &m.history {
             ui.label(RichText::new(format!("{old}  (avant modification)")).size(13.5).color(pal().muted).strikethrough());
@@ -458,6 +491,7 @@ impl App {
         if !m.content.is_empty() {
             markdown::show(ui, &m.content, tint, name);
         }
+        self.invite_cards(ui, &m.content, actions);
         if m.deleted {
             ui.label(RichText::new("supprimé").size(12.0).color(RED));
         } else if m.edited {

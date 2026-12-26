@@ -46,7 +46,8 @@ pub struct Params {
 
 /// Ordres et médias envoyés à la connexion.
 pub enum Ctl {
-    Audio(Vec<u8>),
+    /// `clock` : position dans la prise de son, en échantillons ; `at` : heure de réception.
+    Audio { opus: Vec<u8>, clock: u32, at: std::time::Instant },
     AudioEnd,
     VideoOn { w: usize, h: usize, bitrate: u32, fps: u32 },
     Video(Vec<u8>),
@@ -61,6 +62,9 @@ pub enum ConnEv {
     SourceEnded,
     Ended { code: u16, reason: String },
 }
+
+/// Au-delà, un paquet audio n'est plus du direct.
+const MAX_AGE: Duration = Duration::from_millis(200);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -128,6 +132,15 @@ struct Conn {
     video_on: bool,
     speaking: bool,
     video_epoch: Instant,
+    /// Décalage entre l'horloge du micro et celle du flux, fixé au premier paquet.
+    clock_base: Option<u32>,
+    /// Heure de réception du dernier paquet audio.
+    audio_at: std::time::Instant,
+    /// Pire retard entre micro et envoi, paquets jetés, aller-retour du serveur.
+    worst: Duration,
+    stale: u32,
+    beat_at: Instant,
+    ping: Duration,
     queue: VecDeque<Packet>,
     history: VecDeque<Packet>,
     users: HashMap<u32, Id>,
@@ -227,6 +240,12 @@ async fn open(
         video_on: false,
         speaking: false,
         video_epoch: Instant::now(),
+        clock_base: None,
+        audio_at: std::time::Instant::now(),
+        worst: Duration::ZERO,
+        stale: 0,
+        beat_at: Instant::now(),
+        ping: Duration::ZERO,
         queue: VecDeque::new(),
         history: VecDeque::new(),
         users: HashMap::new(),
@@ -285,6 +304,12 @@ impl Conn {
         let (mut buf, mut nonce, mut acked) = (vec![0u8; 2048], 0u64, Instant::now());
         loop {
             let step = tokio::select! {
+                // La voix passe toujours en premier.
+                biased;
+                c = ctl.recv() => match c {
+                    Some(c) => self.on_ctl(c).await,
+                    None => return (1000, String::new()),
+                },
                 m = self.ws.next() => match m {
                     Some(Ok(m @ (Ws::Text(_) | Ws::Binary(_)))) => {
                         acked = Instant::now();
@@ -298,14 +323,12 @@ impl Conn {
                         return fail("le serveur vocal ne répond plus");
                     }
                     nonce += 1;
+                    self.beat_at = Instant::now();
+                    if nonce % 6 == 0 {
+                        self.report_delay();
+                    }
                     self.json(json!({"op": 3, "d": {"t": nonce, "seq_ack": self.seq_ack}})).await
                 }
-                // Une erreur UDP isolée (ICMP) n'est pas fatale.
-                r = self.udp.recv(&mut buf) => { if let Ok(n) = r { self.on_udp(&buf[..n]).await; } Ok(()) }
-                c = ctl.recv() => match c {
-                    Some(c) => self.on_ctl(c).await,
-                    None => return (1000, String::new()),
-                },
                 _ = pace.tick(), if !self.queue.is_empty() => {
                     for _ in 0..12 {
                         let Some(p) = self.queue.pop_front() else { break };
@@ -318,6 +341,8 @@ impl Conn {
                 }
                 _ = tick.tick() => { self.on_tick().await; Ok(()) }
                 _ = slow.tick() => { self.keepalive().await; Ok(()) }
+                // Une erreur UDP isolée (ICMP) n'est pas fatale.
+                r = self.udp.recv(&mut buf) => { if let Ok(n) = r { self.on_udp(&buf[..n]).await; } Ok(()) }
             };
             if let Err(e) = step {
                 return e;
@@ -350,6 +375,7 @@ impl Conn {
             5 => {
                 self.users.insert(d["ssrc"].as_u64().unwrap_or(0) as u32, id(&d["user_id"]));
             }
+            6 => self.ping = self.beat_at.elapsed(),
             11 => self.known.extend(list(&d["user_ids"]).iter().map(id)),
             12 => self.on_video_state(d),
             13 => {
@@ -501,22 +527,24 @@ impl Conn {
 
     async fn on_ctl(&mut self, c: Ctl) -> Step {
         match c {
-            Ctl::Audio(opus) => {
+            Ctl::Audio { opus, clock, at } => {
+                // Son resté en attente (ouverture de l'appel, réseau bloqué) : l'envoyer retarderait tout le reste.
+                if at.elapsed() > MAX_AGE {
+                    self.stale += 1;
+                    return Ok(());
+                }
                 if !self.can_send() {
                     return Ok(());
                 }
                 self.speak(true).await?;
-                self.hub.heard(self.p.user);
-                self.send_audio(opus).await;
-            }
-            Ctl::AudioEnd => {
-                if self.speaking {
-                    for _ in 0..5 {
-                        self.send_audio(OPUS_SILENCE_PACKET.to_vec()).await;
-                    }
-                    self.speak(false).await?;
+                if self.p.role == Role::Call {
+                    self.hub.heard(self.p.user);
                 }
+                self.send_audio(opus, clock).await;
+                self.audio_at = at;
+                self.worst = self.worst.max(at.elapsed());
             }
+            Ctl::AudioEnd => self.speak(false).await?,
             Ctl::VideoOn { w, h, bitrate, fps } => {
                 if self.p.role == Role::Share {
                     self.speak(true).await?;
@@ -545,15 +573,31 @@ impl Conn {
         Ok(())
     }
 
-    async fn send_audio(&mut self, opus: Vec<u8>) {
+    /// Mesures sans contenu, pour comprendre un retard signalé.
+    fn report_delay(&mut self) {
+        if self.p.role == Role::Call && self.audio.packets > 0 {
+            crate::journal::log(&format!(
+                "voix : micro {} ms, {} ms au pire jusqu'à l'envoi, {} paquets trop vieux jetés, serveur à {} ms",
+                self.hub.mic_delay.load(Relaxed), self.worst.as_millis(), self.stale, self.ping.as_millis()
+            ));
+        }
+        (self.worst, self.stale) = (Duration::ZERO, 0);
+    }
+
+    async fn send_audio(&mut self, opus: Vec<u8>, clock: u32) {
         let Some(payload) = self.protect(MediaType::AUDIO, Codec::OPUS, opus) else { return };
         let a = &mut self.audio;
         a.seq = a.seq.wrapping_add(1);
-        a.ts = a.ts.wrapping_add(super::audio::FRAME as u32);
+        let base = *self.clock_base.get_or_insert(a.ts.wrapping_sub(clock));
+        a.ts = base.wrapping_add(clock);
         a.packets += 1;
         a.bytes = a.bytes.wrapping_add(payload.len() as u32);
         let p = Packet { pt: OPUS_PT, marker: false, seq: a.seq, ts: a.ts, ssrc: a.ssrc, payload };
         self.send_rtp(&p).await;
+    }
+
+    fn video_clock(&self) -> u32 {
+        (self.video_epoch.elapsed().as_micros() * 9 / 100) as u32
     }
 
     fn queue_video(&mut self, frame: Vec<u8>) {
@@ -568,7 +612,7 @@ impl Conn {
             return;
         }
         let Some(frame) = self.protect(MediaType::VIDEO, Codec::H264, frame) else { return };
-        let ts = (self.video_epoch.elapsed().as_micros() * 9 / 100) as u32;
+        let ts = self.video_clock();
         let parts = packetize(&frame);
         let last = parts.len().saturating_sub(1);
         let v = &mut self.video;
@@ -600,12 +644,16 @@ impl Conn {
         // Rapports d'émission : permettent aux autres de caler l'horloge.
         let since_1900 = chrono::Utc::now().timestamp_micros() as f64 / 1e6 + 2_208_988_800.0;
         let ntp = (since_1900 * 4_294_967_296.0) as u64;
-        for (s, on) in [(&self.audio, true), (&self.video, self.video_on)] {
+        // L'heure du rapport et l'horodatage doivent désigner le même instant : sinon
+        // l'application d'en face retarde le son pour le recaler sur l'image.
+        let audio_now = self.audio.ts.wrapping_add((self.audio_at.elapsed().as_micros() * 48 / 1000) as u32);
+        let video_now = self.video_clock();
+        for (s, ts, on) in [(&self.audio, audio_now, true), (&self.video, video_now, self.video_on)] {
             if !on || s.packets == 0 {
                 continue;
             }
             let mut body = ntp.to_be_bytes().to_vec();
-            for v in [s.ts, s.packets, s.bytes] {
+            for v in [ts, s.packets, s.bytes] {
                 body.extend(v.to_be_bytes());
             }
             let raw = self.crypto.seal_rtcp(200, 0, s.ssrc, &body);
@@ -691,7 +739,7 @@ impl Conn {
         if opus != OPUS_SILENCE_PACKET && self.p.role == Role::Call {
             self.hub.heard(user);
         }
-        let volume = self.hub.volume(user);
+        let volume = self.hub.volume(self.key(user));
         self.hub.mixer.lock().unwrap().push((self.p.conn, p.ssrc), &pcm, volume);
     }
 

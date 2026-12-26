@@ -98,7 +98,9 @@ pub async fn upload(
     files: &[Upload],
     sent: impl Fn(u64) + Clone + Send + Sync + 'static,
 ) -> Result<Value, String> {
-    let wanted: Vec<Value> = files.iter().map(|f| json!({"filename": f.name, "file_size": f.size})).collect();
+    let wanted: Vec<Value> = files.iter().enumerate()
+        // Discord ne rend un `id` que si on le lui donne, et le message l'exige.
+        .map(|(i, f)| json!({"id": i.to_string(), "filename": f.name, "file_size": f.size})).collect();
     let answer = rest
         .call("POST", &format!("/channels/{channel}/attachments"), Some(json!({ "files": wanted })))
         .await
@@ -111,7 +113,7 @@ pub async fn upload(
         return Err("Discord n'a pas donné d'adresse pour chaque fichier.".into());
     }
     let mut out = vec![];
-    for (f, slot) in files.iter().zip(slots) {
+    for (i, (f, slot)) in files.iter().zip(slots).enumerate() {
         // Adresse déjà signée : le token de session ne doit surtout pas y être joint.
         let req = rest.http.put(text(&slot["upload_url"])).header("Content-Length", f.size);
         let req = req.timeout(Duration::from_secs(3 * 3600)).body(f.body(sent.clone()).await?);
@@ -119,7 +121,7 @@ pub async fn upload(
         if !res.status().is_success() {
             return Err(format!("{} refusé par le stockage ({})", f.name, res.status().as_u16()));
         }
-        out.push(json!({"id": slot["id"], "filename": f.name, "uploaded_filename": slot["upload_filename"]}));
+        out.push(json!({"id": i.to_string(), "filename": f.name, "uploaded_filename": slot["upload_filename"]}));
     }
     Ok(out.into())
 }
@@ -152,7 +154,9 @@ mod tests {
                 let (code, answer) = match (refuse, head.starts_with("post")) {
                     (true, _) => (413, json!({"message": "Request entity too large", "code": 40005})),
                     (_, true) => {
-                        let slot = |i: u64| json!({"id": i, "upload_url": format!("{root}/depot/{i}"), "upload_filename": format!("u/{i}")});
+                        // Comme le vrai : pas d'`id` si la demande n'en avait pas.
+                        let ask: Value = serde_json::from_slice(&body).unwrap();
+                        let slot = |i: usize| json!({"id": ask["files"][i]["id"], "upload_url": format!("{root}/depot/{i}"), "upload_filename": format!("u/{i}")});
                         (200, json!({"attachments": [slot(0), slot(1)]}))
                     }
                     _ => (200, Value::Null),
@@ -189,13 +193,13 @@ mod tests {
         let (ask, body) = seen.recv().await.unwrap();
         assert!(ask.starts_with("post /channels/5/attachments ") && ask.contains("secret-token"));
         let body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["files"][0], json!({"filename": "gros.bin", "file_size": 200_000}));
+        assert_eq!(body["files"][0], json!({"id": "0", "filename": "gros.bin", "file_size": 200_000}));
         let (put, body) = seen.recv().await.unwrap();
         assert!(put.starts_with("put /depot/0 ") && !put.contains("secret-token"));
         assert!(body.len() == 200_000 && body.iter().enumerate().all(|(i, b)| *b as usize == i % 251));
         assert_eq!(seen.recv().await.unwrap().1, b"bonjour");
         assert_eq!(total.load(SeqCst), 200_007);
-        assert_eq!(list[1]["uploaded_filename"], "u/1");
+        assert_eq!(list[1], json!({"id": "1", "filename": files[1].name, "uploaded_filename": "u/1"}));
     }
 
     #[tokio::test]

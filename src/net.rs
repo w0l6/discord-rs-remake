@@ -33,7 +33,80 @@ const API: &str = "https://discord.com/api/v9";
 const GATEWAY: &str = "wss://gateway.discord.gg/?v=9&encoding=json";
 const REMOTE_AUTH: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
 
+#[derive(Clone)]
+pub enum Relate {
+    /// Demande d'ami par nom d'utilisateur.
+    Ask(String),
+    /// Accepte la demande reçue, ou en envoie une.
+    Accept(Id),
+    /// Retire l'ami, refuse ou annule la demande, ou débloque.
+    Remove(Id),
+    Block(Id),
+    Ignore(Id, bool),
+}
+/// Action de modération.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mod {
+    Mute(bool),
+    Deafen(bool),
+    Disconnect,
+    /// Durée en secondes ; `None` lève l'exclusion.
+    Timeout(Option<u64>),
+    Kick,
+    /// Secondes de messages à effacer.
+    Ban(u64),
+}
+impl Mod {
+    /// (méthode, adresse, corps, phrase de succès)
+    fn request(self, guild: Id, user: Id, name: &str) -> (&'static str, String, Option<Value>, String) {
+        let member = format!("/guilds/{guild}/members/{user}");
+        let edit = |body: Value, done: &str| ("PATCH", member.clone(), Some(body), format!("{name} {done}."));
+        match self {
+            Self::Mute(on) => edit(json!({ "mute": on }), if on { "n'a plus la parole sur le serveur" } else { "peut de nouveau parler" }),
+            Self::Deafen(on) => edit(json!({ "deaf": on }), if on { "n'entend plus rien sur le serveur" } else { "entend de nouveau" }),
+            Self::Disconnect => edit(json!({ "channel_id": null }), "a quitté le vocal"),
+            Self::Timeout(None) => edit(json!({ "communication_disabled_until": null }), "peut de nouveau participer"),
+            Self::Timeout(Some(s)) => {
+                let end = (chrono::Utc::now() + chrono::Duration::seconds(s as i64)).to_rfc3339();
+                edit(json!({ "communication_disabled_until": end }), "ne peut plus participer pour le moment")
+            }
+            Self::Kick => ("DELETE", member, None, format!("Expulsion faite : {name}.")),
+            Self::Ban(delete) => {
+                let body = json!({ "delete_message_seconds": delete });
+                ("PUT", format!("/guilds/{guild}/bans/{user}"), Some(body), format!("Bannissement fait : {name}."))
+            }
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum QuestOp {
+    Accept,
+    /// Récupère la récompense pour cette plateforme.
+    Claim(u64),
+    Code,
+}
+/// Écran « Quêtes » de l'application, d'où vient l'action.
+const QUEST_HOME: u64 = 11;
+
 pub enum Cmd {
+    Moderate { guild: Id, user: Id, name: String, op: Mod, reason: String },
+    /// Marque comme lus : (salon, dernier message).
+    AckAll(Vec<(Id, Id)>),
+    Invite(String),
+    /// Accepte une invitation.
+    Join(String),
+    Relate(Relate),
+    OpenDm(Id),
+    /// Notre profil général, sans celui d'un serveur.
+    MyProfile(Id),
+    /// Champs modifiés de `/users/@me` et `/users/@me/profile` ; vides s'il n'y a rien à changer.
+    SaveProfile { user: Value, profile: Value },
+    /// Statut : réglage à enregistrer.
+    SaveStatus(String),
+    /// Message brut pour la gateway.
+    Gateway(Value),
+    Quests,
+    Quest(Id, QuestOp),
     StartQr,
     Login { email: String, password: String },
     /// Code à 6 chiffres demandé après le mot de passe.
@@ -65,6 +138,18 @@ pub enum Cmd {
 }
 
 pub enum Ev {
+    /// Résultat d'une action, à annoncer.
+    Done(Result<String, String>),
+    Invite(String, Result<Value, String>),
+    Joined(String, Result<Value, String>),
+    /// Nom à qui la demande d'ami est partie.
+    Asked(Result<String, String>),
+    DmOpened(Value),
+    MyProfile(Result<Value, String>),
+    ProfileSaved(Result<Value, String>),
+    StatusSaved(Result<String, String>),
+    Quests(Result<Value, String>),
+    Quest { quest: Id, op: QuestOp, result: Result<Value, String> },
     /// Lien à afficher en QR code, à scanner avec l'application mobile.
     Qr(String),
     QrScanned,
@@ -164,6 +249,122 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out, hub: Arc<Hub>) {
                         Ok(_) => Ev::LoginFailed("Réponse inattendue de Discord.".into()),
                         Err(e) => Ev::LoginFailed(e),
                     });
+                });
+            }
+            Cmd::Invite(code) => {
+                tokio::spawn(async move {
+                    let r = rest.call("GET", &format!("/invites/{code}?with_counts=true"), None).await;
+                    o.send(Ev::Invite(code, r));
+                });
+            }
+            Cmd::Join(code) => {
+                tokio::spawn(async move {
+                    let r = rest.call("POST", &format!("/invites/{code}"), Some(json!({}))).await;
+                    o.send(Ev::Joined(code, r));
+                });
+            }
+            Cmd::Moderate { guild, user, name, op, reason } => {
+                tokio::spawn(async move {
+                    let (method, path, body, done) = op.request(guild, user, &name);
+                    let r = rest.call_with(method, &path, body, &reason).await;
+                    o.send(Ev::Done(r.map(|_| done).map_err(|e| format!("Action refusée : {e}"))));
+                });
+            }
+            Cmd::AckAll(all) => {
+                let one = |(c, m): &(Id, Id)| json!({"channel_id": c.to_string(), "message_id": m.to_string(), "read_state_type": 0});
+                let all: Vec<Value> = all.iter().map(one).collect();
+                rest.fire(o, "POST", "/read-states/ack-bulk".into(), Some(json!({ "read_states": all })));
+            }
+            Cmd::Relate(r) => {
+                tokio::spawn(async move {
+                    let path = |u: &Id| format!("/users/@me/relationships/{u}");
+                    let result = match &r {
+                        Relate::Ask(name) => {
+                            let body = json!({"username": name, "discriminator": null});
+                            rest.call("POST", "/users/@me/relationships", Some(body)).await
+                        }
+                        Relate::Accept(u) => rest.call("PUT", &path(u), Some(json!({}))).await,
+                        Relate::Block(u) => rest.call("PUT", &path(u), Some(json!({"type": 2}))).await,
+                        Relate::Remove(u) => rest.call("DELETE", &path(u), None).await,
+                        Relate::Ignore(u, on) => {
+                            rest.call(if *on { "PUT" } else { "DELETE" }, &format!("{}/ignore", path(u)), None).await
+                        }
+                    };
+                    match (r, result) {
+                        (Relate::Ask(name), result) => o.send(Ev::Asked(result.map(|_| name))),
+                        (_, Err(e)) => o.send(Ev::Error(e)),
+                        _ => {}
+                    }
+                });
+            }
+            Cmd::OpenDm(user) => {
+                tokio::spawn(async move {
+                    let body = json!({"recipients": [user.to_string()]});
+                    o.send(match rest.call("POST", "/users/@me/channels", Some(body)).await {
+                        Ok(v) => Ev::DmOpened(v),
+                        Err(e) => Ev::Error(format!("Conversation non ouverte : {e}")),
+                    });
+                });
+            }
+            Cmd::MyProfile(me) => {
+                tokio::spawn(async move {
+                    o.send(Ev::MyProfile(rest.call("GET", &format!("/users/{me}/profile"), None).await));
+                });
+            }
+            Cmd::SaveProfile { user, profile } => {
+                tokio::spawn(async move {
+                    let some = |v: &Value| v.as_object().is_some_and(|o| !o.is_empty());
+                    let mut saved = Value::Null;
+                    if some(&user) {
+                        match rest.call("PATCH", "/users/@me", Some(user)).await {
+                            Ok(v) => saved = v,
+                            Err(e) => return o.send(Ev::ProfileSaved(Err(e))),
+                        }
+                        // Discord peut renouveler la session à cette occasion.
+                        let token = text(&saved["token"]);
+                        if !token.is_empty() && token != rest.token {
+                            o.send(Ev::Token(token.clone()));
+                        }
+                    }
+                    if some(&profile) {
+                        let token = Some(text(&saved["token"])).filter(|t| !t.is_empty());
+                        let rest = Rest { token: token.unwrap_or(rest.token), ..rest };
+                        if let Err(e) = rest.call("PATCH", "/users/@me/profile", Some(profile)).await {
+                            return o.send(Ev::ProfileSaved(Err(e)));
+                        }
+                    }
+                    o.send(Ev::ProfileSaved(Ok(saved)));
+                });
+            }
+            Cmd::SaveStatus(settings) => {
+                tokio::spawn(async move {
+                    let body = json!({ "settings": settings });
+                    let r = rest.call("PATCH", "/users/@me/settings-proto/1", Some(body)).await;
+                    o.send(Ev::StatusSaved(r.map(|_| settings)));
+                });
+            }
+            Cmd::Gateway(v) => {
+                if let Some((_, tx)) = &gateway {
+                    let _ = tx.send(v);
+                }
+            }
+            Cmd::Quests => {
+                tokio::spawn(async move { o.send(Ev::Quests(rest.call("GET", "/quests/@me", None).await)) });
+            }
+            Cmd::Quest(quest, op) => {
+                tokio::spawn(async move {
+                    let at = |end: &str| format!("/quests/{quest}/{end}");
+                    let result = match op {
+                        QuestOp::Accept => {
+                            rest.call("POST", &at("enroll"), Some(json!({"location": QUEST_HOME}))).await
+                        }
+                        QuestOp::Claim(platform) => {
+                            let body = json!({"location": QUEST_HOME, "platform": platform});
+                            rest.call("POST", &at("claim-reward"), Some(body)).await
+                        }
+                        QuestOp::Code => rest.call("GET", &at("reward-code"), None).await,
+                    };
+                    o.send(Ev::Quest { quest, op, result });
                 });
             }
             Cmd::Voice(c) => {
@@ -335,18 +536,25 @@ impl Rest {
     }
 
     pub async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
-        let r = self.request(method, path, body).await;
+        self.call_with(method, path, body, "").await
+    }
+    /// `reason` : raison écrite dans le journal du serveur.
+    async fn call_with(&self, method: &str, path: &str, body: Option<Value>, reason: &str) -> Result<Value, String> {
+        let r = self.request(method, path, body, reason).await;
         if let Err(e) = &r {
             log(&format!("REST {method} {path} : {e}"));
         }
         r
     }
-    async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+    async fn request(&self, method: &str, path: &str, body: Option<Value>, reason: &str) -> Result<Value, String> {
         for _ in 0..3 {
             let mut req =
                 self.http.request(method.parse().expect("méthode HTTP"), format!("{}{path}", self.api));
             if !self.token.is_empty() {
                 req = req.header("Authorization", &self.token);
+            }
+            if !reason.trim().is_empty() {
+                req = req.header("X-Audit-Log-Reason", escape(reason.trim()));
             }
             req = match &body {
                 Some(b) => req.json(b),
@@ -370,7 +578,12 @@ impl Rest {
                 return Ok(v);
             }
             if v["captcha_key"].is_array() {
-                return Err("Discord demande un captcha, que FaultCord ne gère pas. Passe par le QR code.".into());
+                let other = if path.starts_with("/auth") {
+                    "Passe par le QR code."
+                } else {
+                    "Fais cette action dans l'application officielle."
+                };
+                return Err(format!("Discord demande un captcha, que FaultCord ne gère pas. {other}"));
             }
             if let Some(m) = first_error(&v["errors"]) {
                 return Err(m);
@@ -607,7 +820,7 @@ async fn gateway_once(
                 if t == "READY" {
                     let d = json!({"user": {"id": v["d"]["user"]["id"]}, "session_id": s.id});
                     let _ = voice.send(voice::In::Dispatch(t.clone(), d));
-                } else if t.starts_with("VOICE_S") || t.starts_with("STREAM_") {
+                } else if t.starts_with("VOICE_S") || t == "VOICE_CHANNEL_EFFECT_SEND" || t.starts_with("STREAM_") {
                     let _ = voice.send(voice::In::Dispatch(t.clone(), v["d"].clone()));
                 }
                 out.send(Ev::Dispatch(t, v["d"].take()));

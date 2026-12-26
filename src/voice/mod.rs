@@ -1,9 +1,12 @@
 //! Appels vocaux, caméra et partage d'écran.
 pub mod audio;
 pub mod conn;
+pub mod loopback;
 #[cfg(test)]
 mod mock;
 pub mod rtp;
+mod sounds;
+pub mod thumbs;
 pub mod video;
 
 use crate::model::{id, text, Id};
@@ -12,7 +15,7 @@ use conn::{ConnEv, Ctl, Params, Role};
 use eframe::egui;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -24,7 +27,7 @@ use tokio::{
     sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
 };
-use video::{Capture, Quality, Source};
+use video::{Capture, Mode, Quality, Source};
 
 /// Flux vidéo affichable : caméra ou partage d'écran d'une personne.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -47,6 +50,11 @@ pub struct Config {
     pub gate: f32,
     pub camera: u32,
     pub volumes: HashMap<Id, f32>,
+    /// Volume du partage d'écran de chacun, à part de sa voix.
+    pub stream_volumes: HashMap<Id, f32>,
+    /// Personnes, ou leurs sons du soundboard, rendues muettes ici seulement.
+    pub silenced: HashSet<Id>,
+    pub no_sounds: HashSet<Id>,
     pub share: Quality,
 }
 impl Config {
@@ -55,26 +63,52 @@ impl Config {
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let volumes = v["volumes"].as_object().into_iter().flatten();
+        let volumes = |k: &str| {
+            let all = v[k].as_object().into_iter().flatten();
+            all.filter_map(|(k, v)| Some((k.parse().ok()?, v.as_f64()? as f32))).collect()
+        };
+        let people = |k: &str| crate::model::list(&v[k]).iter().map(id).collect();
         let base = Quality::default();
         let n = |k: &str, or: u32| v[k].as_u64().map_or(or, |n| n as u32);
         Self {
             share: Quality {
-                height: n("share_height", base.height).clamp(480, 1080),
+                height: n("share_height", base.height).clamp(480, 1440),
                 fps: n("share_fps", base.fps).clamp(5, 60),
                 cursor: v["share_cursor"].as_bool().unwrap_or(true),
+                sound: v["share_sound"].as_bool().unwrap_or(true),
+                mode: match v["share_mode"].as_str() {
+                    Some("texte") => Mode::Text,
+                    // Un réglage choisi avant l'arrivée des modes est gardé.
+                    Some("perso") => Mode::Custom,
+                    None if v["share_height"].is_u64() => Mode::Custom,
+                    _ => Mode::Game,
+                },
             },
             input: v["input"].as_str().map(Into::into),
             output: v["output"].as_str().map(Into::into),
             gate: v["gate"].as_f64().unwrap_or(-50.0) as f32,
             camera: v["camera"].as_u64().unwrap_or(0) as u32,
-            volumes: volumes.filter_map(|(k, v)| Some((k.parse().ok()?, v.as_f64()? as f32))).collect(),
+            volumes: volumes("volumes"),
+            stream_volumes: volumes("stream_volumes"),
+            silenced: people("silenced"),
+            no_sounds: people("no_sounds"),
         }
     }
     pub fn save(&self, path: &PathBuf) -> std::io::Result<()> {
-        let volumes: HashMap<String, f32> = self.volumes.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let volumes = |m: &HashMap<Id, f32>| -> HashMap<String, f32> {
+            m.iter().filter(|(_, v)| **v != 1.0).map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+        let people = |s: &HashSet<Id>| s.iter().map(Id::to_string).collect::<Vec<_>>();
+        let mode = match self.share.mode {
+            Mode::Game => "jeux",
+            Mode::Text => "texte",
+            Mode::Custom => "perso",
+        };
         let v = json!({"input": self.input, "output": self.output, "gate": self.gate,
-                       "camera": self.camera, "volumes": volumes, "share_height": self.share.height,
+                       "camera": self.camera, "volumes": volumes(&self.volumes),
+                       "stream_volumes": volumes(&self.stream_volumes), "silenced": people(&self.silenced),
+                       "no_sounds": people(&self.no_sounds), "share_mode": mode, "share_sound": self.share.sound,
+                       "share_height": self.share.height,
                        "share_fps": self.share.fps, "share_cursor": self.share.cursor});
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
@@ -93,6 +127,8 @@ pub struct Hub {
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
     mic_level: AtomicU32,
+    /// Retard annoncé par le micro, en ms.
+    pub mic_delay: AtomicU32,
     warnings: Mutex<Vec<String>>,
 }
 impl Hub {
@@ -106,6 +142,7 @@ impl Hub {
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             mic_level: AtomicU32::new((-100f32).to_bits()),
+            mic_delay: AtomicU32::new(0),
             warnings: Default::default(),
         })
     }
@@ -122,8 +159,17 @@ impl Hub {
     pub fn is_talking(&self, user: Id) -> bool {
         self.talking.lock().unwrap().get(&user).is_some_and(|t| t.elapsed() < Duration::from_millis(300))
     }
-    fn volume(&self, user: Id) -> f32 {
-        self.config.lock().unwrap().volumes.get(&user).copied().unwrap_or(1.0)
+    fn volume(&self, key: Key) -> f32 {
+        let c = self.config.lock().unwrap();
+        if !key.stream && c.silenced.contains(&key.user) {
+            return 0.0;
+        }
+        let all = if key.stream { &c.stream_volumes } else { &c.volumes };
+        all.get(&key.user).copied().unwrap_or(1.0)
+    }
+    fn wants_sound(&self, user: Id) -> bool {
+        let c = self.config.lock().unwrap();
+        !c.no_sounds.contains(&user) && !c.silenced.contains(&user)
     }
     fn set_mic_level(&self, db: f32) {
         self.mic_level.store(db.to_bits(), Relaxed);
@@ -150,6 +196,8 @@ pub enum VoiceCmd {
     Share(Option<Source>),
     /// Réglages du partage modifiés dans le `Hub` : relance la capture sans couper le partage.
     ShareQuality,
+    /// Active ou coupe le son du partage, selon le `Hub`.
+    ShareSound,
     Watch(Id),
     Unwatch(Id),
 }
@@ -201,11 +249,20 @@ struct Stream {
     server: Option<(String, String)>,
     link: Option<Link>,
     capture: Option<Capture>,
+    sound: Option<loopback::Loopback>,
     since: Instant,
 }
 impl Stream {
+    fn start_sound(&mut self, hub: &Arc<Hub>) {
+        self.sound = None;
+        let on = hub.config.lock().unwrap().share.sound && !cfg!(test);
+        // Sans capture d'image, la connexion n'est pas encore prête.
+        if let (true, Some(src), Some(l), true) = (on, &self.source, &self.link, self.capture.is_some()) {
+            self.sound = loopback::start(hub.clone(), src, l.tx.clone());
+        }
+    }
     fn new(source: Option<Source>) -> Self {
-        Self { source, rtc: 0, server: None, link: None, capture: None, since: Instant::now() }
+        Self { source, rtc: 0, server: None, link: None, capture: None, sound: None, since: Instant::now() }
     }
 }
 
@@ -219,6 +276,7 @@ pub struct Manager {
     streams: HashMap<String, Stream>,
     events: UnboundedSender<(u64, ConnEv)>,
     next_id: u64,
+    sounds: sounds::Sounds,
 }
 
 fn owner(key: &str) -> Id {
@@ -242,6 +300,7 @@ impl Manager {
             streams: HashMap::new(),
             events,
             next_id: 0,
+            sounds: Default::default(),
         };
         let mut watch = tokio::time::interval(Duration::from_secs(1));
         loop {
@@ -369,6 +428,11 @@ impl Manager {
                     s.capture = Some(video::start(self.hub.clone(), src.clone(), k, l.tx.clone(), l.force_key.clone()));
                 }
             }
+            VoiceCmd::ShareSound => {
+                if let Some(s) = self.stream_key(self.me).and_then(|k| self.streams.get_mut(&k)) {
+                    s.start_sound(&self.hub);
+                }
+            }
             VoiceCmd::Watch(user) => {
                 let Some(key) = self.stream_key(user).filter(|k| !self.streams.contains_key(k)) else { return };
                 self.gw(20, json!({ "stream_key": key }));
@@ -413,6 +477,12 @@ impl Manager {
                 } else if let Some(c) = &mut self.call {
                     c.view.channel = channel;
                     c.view.guild = id(&d["guild_id"]);
+                }
+            }
+            "VOICE_CHANNEL_EFFECT_SEND" => {
+                let here = self.call.as_ref().is_some_and(|c| c.view.connected && c.view.channel == id(&d["channel_id"]));
+                if here && !self.hub.deafened.load(Relaxed) {
+                    self.sounds.play(self.hub.clone(), d);
                 }
             }
             "VOICE_SERVER_UPDATE" => {
@@ -542,6 +612,7 @@ impl Manager {
                 if let (Some(src), Some(l)) = (&s.source, &s.link) {
                     let k = Key { stream: true, user: self.me };
                     s.capture = Some(video::start(self.hub.clone(), src.clone(), k, l.tx.clone(), l.force_key.clone()));
+                    s.start_sound(&self.hub);
                     self.gw(22, json!({"stream_key": key, "paused": false}));
                 }
             }

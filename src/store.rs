@@ -14,6 +14,9 @@ pub struct VoiceState {
     pub channel: Id,
     pub mute: bool,
     pub deaf: bool,
+    /// Imposés par la modération du serveur.
+    pub server_mute: bool,
+    pub server_deaf: bool,
     pub video: bool,
     pub stream: bool,
 }
@@ -32,6 +35,10 @@ pub struct Store {
     pub lists: HashMap<(Id, String), MemberList>,
     pub profiles: HashMap<Id, Profile>,
     pub mentions: HashMap<Id, u64>,
+    /// Amis, demandes et personnes bloquées, avec le surnom donné.
+    pub bonds: HashMap<Id, (Bond, Option<String>)>,
+    /// Personnes ignorées : leurs messages sont repliés, sans qu'elles le sachent.
+    pub ignored: HashSet<Id>,
     /// Serveurs et salons en sourdine.
     pub muted: HashSet<Id>,
     pub channels: HashMap<Id, Channel>,
@@ -78,7 +85,11 @@ impl Store {
                     g.roles.remove(&id(&d["role_id"]));
                 }
             }
-            "GUILD_MEMBER_UPDATE" if id(&d["user"]["id"]) == self.me.id => {
+            "GUILD_MEMBER_UPDATE" if id(&d["user"]["id"]) != self.me.id => self.add_member(id(&d["guild_id"]), d),
+            "GUILD_MEMBER_REMOVE" => {
+                self.members.remove(&(id(&d["guild_id"]), id(&d["user"]["id"])));
+            }
+            "GUILD_MEMBER_UPDATE" => {
                 if let Some(g) = self.guilds.get_mut(&id(&d["guild_id"])) {
                     g.my_roles = Some(list(&d["roles"]).iter().map(id).collect());
                 }
@@ -121,6 +132,28 @@ impl Store {
                 }
                 self.lists.entry((guild, text(&d["id"]))).or_default().apply(d);
             }
+            "RELATIONSHIP_ADD" => self.add_bond(d),
+            "RELATIONSHIP_UPDATE" => {
+                self.set_ignored(id(&d["id"]), d);
+                if let Some(b) = self.bonds.get_mut(&id(&d["id"])) {
+                    b.1 = d["nickname"].as_str().map(Into::into);
+                }
+            }
+            "RELATIONSHIP_REMOVE" => {
+                self.bonds.remove(&id(&d["id"]));
+                self.ignored.remove(&id(&d["id"]));
+            }
+            "USER_UPDATE" if id(&d["id"]) == self.me.id => {
+                // L'événement ne redonne pas toujours la formule Nitro.
+                let premium = self.me.premium;
+                self.me = User::parse(d);
+                if d["premium_type"].is_null() {
+                    self.me.premium = premium;
+                }
+                if let Some(u) = self.users.get_mut(&self.me.id) {
+                    *u = self.me.clone();
+                }
+            }
             "MESSAGE_ACK" => {
                 let c = id(&d["channel_id"]);
                 if self.channels.get(&c).is_none_or(|x| x.last_message <= id(&d["message_id"])) {
@@ -144,7 +177,7 @@ impl Store {
                 if let Some(c) = self.channels.get_mut(&m.channel) {
                     c.last_message = m.id;
                 }
-                if m.channel != self.open && m.author.id != self.me.id {
+                if m.channel != self.open && m.author.id != self.me.id && !self.is_masked(m.author.id) {
                     self.unread.insert(m.channel);
                     let private = self.channels.get(&m.channel).is_some_and(|c| c.guild == 0);
                     if private || m.mentions.contains_key(&self.me.id) {
@@ -179,6 +212,9 @@ impl Store {
     fn on_ready(&mut self, d: &Value) {
         self.me = User::parse(&d["user"]);
         self.users = list(&d["users"]).iter().map(User::parse).map(|u| (u.id, u)).collect();
+        self.bonds.clear();
+        self.ignored.clear();
+        list(&d["relationships"]).iter().for_each(|r| self.add_bond(r));
         self.guilds.clear();
         self.guild_order.clear();
         self.channels.clear();
@@ -256,14 +292,85 @@ impl Store {
         self.own_presence();
     }
     /// Notre statut choisi l'emporte sur celui, technique, de la session.
-    fn own_presence(&mut self) {
+    pub fn own_presence(&mut self) {
         let p = self.presences.entry(self.me.id).or_default();
         if !self.settings.status.is_empty() && self.settings.status != "unknown" {
             p.status = self.settings.status.clone();
         }
-        if !self.settings.custom.is_empty() {
+        if self.settings.loaded || !self.settings.custom.is_empty() {
             p.custom = self.settings.custom.clone();
         }
+    }
+
+    fn add_bond(&mut self, r: &Value) {
+        let user = id(&r["id"]).max(id(&r["user_id"]));
+        if r["user"]["username"].is_string() {
+            self.users.insert(user, User::parse(&r["user"]));
+        }
+        self.set_ignored(user, r);
+        match Bond::parse(r) {
+            Some(b) => _ = self.bonds.insert(user, (b, r["nickname"].as_str().map(Into::into))),
+            None => _ = self.bonds.remove(&user),
+        }
+    }
+    fn set_ignored(&mut self, user: Id, r: &Value) {
+        match r["user_ignored"].as_bool() {
+            Some(true) => _ = self.ignored.insert(user),
+            Some(false) => _ = self.ignored.remove(&user),
+            None => {}
+        }
+    }
+    /// Personne bloquée ou ignorée.
+    pub fn is_masked(&self, user: Id) -> bool {
+        self.ignored.contains(&user) || self.bond(user) == Some(Bond::Blocked)
+    }
+    pub fn timed_out(&self, guild: Id, user: Id) -> bool {
+        self.members.get(&(guild, user)).is_some_and(|m| m.timeout > chrono::Utc::now().timestamp_millis())
+    }
+    /// Droits de modération utilisables sur cette personne.
+    pub fn power(&self, guild: Id, user: Id) -> u64 {
+        const VOICE: u64 = MUTE_MEMBERS | DEAFEN_MEMBERS | MOVE_MEMBERS;
+        let Some(g) = self.guilds.get(&guild).filter(|_| user != self.me.id) else { return 0 };
+        let Some(mine) = &g.my_roles else { return 0 };
+        let all = |roles: &[Id]| {
+            let p = roles.iter().chain([&g.id]).filter_map(|r| g.roles.get(r)).fold(0, |p, r| p | r.permissions);
+            if p & ADMINISTRATOR != 0 { u64::MAX } else { p }
+        };
+        let top = |roles: &[Id]| roles.iter().filter_map(|r| g.roles.get(r)).map(|r| r.position).max().unwrap_or(0);
+        let theirs = self.members.get(&(guild, user)).map_or(&[][..], |m| &m.roles);
+        let owner = g.owner == self.me.id;
+        let general = if owner { u64::MAX } else { all(mine) };
+        // En vocal, les droits du salon comptent, mais pas l'ordre des rôles.
+        let place = self.voice.get(&user).filter(|v| v.guild == guild).and_then(|v| self.channels.get(&v.channel));
+        let mut p = place.map_or(general, |c| self.permissions(c)) & VOICE;
+        if g.owner != user && (owner || top(mine) > top(theirs)) {
+            p |= general & (KICK_MEMBERS | BAN_MEMBERS);
+            // Discord refuse d'exclure temporairement un administrateur.
+            if all(theirs) & ADMINISTRATOR == 0 {
+                p |= general & MODERATE_MEMBERS;
+            }
+        }
+        p
+    }
+    pub fn bond(&self, user: Id) -> Option<Bond> {
+        self.bonds.get(&user).map(|b| b.0)
+    }
+    /// Personnes ayant ce lien avec nous, avec le nom à afficher, par ordre alphabétique.
+    pub fn bonded(&self, kind: Bond) -> Vec<(&User, &str)> {
+        let with = self.bonds.iter().filter(|(_, b)| b.0 == kind);
+        let mut all: Vec<_> = with
+            .filter_map(|(i, b)| {
+                let u = self.users.get(i)?;
+                Some((u, b.1.as_deref().unwrap_or(u.display())))
+            })
+            .collect();
+        all.sort_by_cached_key(|(u, n)| (n.to_lowercase(), u.id));
+        all
+    }
+    /// Conversation à deux déjà ouverte avec cette personne.
+    pub fn dm_with(&self, user: Id) -> Option<Id> {
+        let with = |c: &&Channel| c.kind == 1 && c.recipients.first().is_some_and(|r| r.id == user);
+        self.channels.values().filter(with).max_by_key(|c| c.last_message).map(|c| c.id)
     }
 
     fn add_member(&mut self, guild: Id, m: &Value) {
@@ -362,6 +469,8 @@ impl Store {
             channel,
             mute: on("self_mute") || on("mute"),
             deaf: on("self_deaf") || on("deaf"),
+            server_mute: on("mute"),
+            server_deaf: on("deaf"),
             video: on("self_video"),
             stream: on("self_stream"),
         };
@@ -475,7 +584,9 @@ impl Store {
     pub fn share_limit(&self, guild: Id) -> (u32, u32) {
         let tier = self.guilds.get(&guild).map_or(0, |g| g.tier);
         match (self.me.premium, tier) {
-            (1 | 2, _) | (_, 2..) => (1080, 60),
+            // Image réduite à 1440 au plus : au-delà, l'encodage ne suit plus.
+            (2, _) => (1440, 60),
+            (1, _) | (_, 2..) => (1080, 60),
             (_, 1) => (720, 60),
             _ => (720, 30),
         }
@@ -656,6 +767,28 @@ mod tests {
     }
 
     #[test]
+    fn friends_follow_events() {
+        let (mut s, p) = demo_store();
+        let names = |s: &Store, b| -> Vec<String> { s.bonded(b).into_iter().map(|x| x.1.to_owned()).collect() };
+        assert_eq!(names(&s, Bond::Friend), ["Léa", "Nina", "Tomtom"]);
+        assert_eq!(names(&s, Bond::Incoming), ["Zoé"]);
+        let zoe = s.bonded(Bond::Incoming)[0].0.id;
+        s.handle("RELATIONSHIP_ADD", &json!({"id": zoe.to_string(), "type": 1, "nickname": null}), &p);
+        s.handle("RELATIONSHIP_REMOVE", &json!({"id": demo::TOM.to_string(), "type": 1}), &p);
+        s.handle("RELATIONSHIP_UPDATE", &json!({"id": demo::LEA.to_string(), "type": 1, "nickname": "Lélé"}), &p);
+        assert_eq!(names(&s, Bond::Friend), ["Lélé", "Nina", "Zoé"]);
+        assert_eq!(s.dm_with(demo::LEA), Some(4000 << 22));
+        assert_eq!(s.dm_with(zoe), None);
+        s.handle("RELATIONSHIP_ADD", &json!({"id": zoe.to_string(), "type": 0, "user_ignored": true}), &p);
+        assert!(s.is_masked(zoe) && s.bond(zoe).is_none());
+        s.handle("RELATIONSHIP_REMOVE", &json!({"id": zoe.to_string()}), &p);
+        assert!(!s.is_masked(zoe));
+        s.me.premium = 2;
+        s.handle("USER_UPDATE", &json!({"id": demo::ME.to_string(), "username": "moi", "global_name": "Neuf"}), &p);
+        assert_eq!((s.me.display(), s.me.premium), ("Neuf", 2));
+    }
+
+    #[test]
     fn hidden_channel_permissions() {
         let (mut s, p) = demo_store();
         assert!(s.can_view(&s.channels[&demo::GENERAL]));
@@ -667,5 +800,28 @@ mod tests {
             &p,
         );
         assert!(s.can_view(&s.channels[&demo::STAFF]));
+    }
+
+    #[test]
+    fn moderation_follows_roles() {
+        let (mut s, p) = (Store::default(), Plugins::new(None));
+        s.handle("READY", &demo::ready(), &p);
+        let g = demo::GUILD;
+        let usual = KICK_MEMBERS | BAN_MEMBERS | MODERATE_MEMBERS;
+        let voice = MUTE_MEMBERS | DEAFEN_MEMBERS | MOVE_MEMBERS;
+        assert_eq!(s.power(g, demo::TOM), usual | voice);
+        // Propriétaire : seulement en vocal. Soi-même : rien.
+        assert_eq!(s.power(g, demo::LEA), voice);
+        assert_eq!(s.power(g, demo::ME), 0);
+        assert_eq!(s.power(0, demo::TOM), 0);
+        // Tom reçoit le même rôle que nous : plus de sanction possible.
+        let role = (2003u64 << 22).to_string();
+        let mut d = json!({"guild_id": g.to_string(), "user": {"id": demo::TOM.to_string()}, "roles": [role],
+                           "communication_disabled_until": "2099-01-01T00:00:00+00:00"});
+        s.handle("GUILD_MEMBER_UPDATE", &d, &p);
+        assert_eq!((s.power(g, demo::TOM), s.timed_out(g, demo::TOM)), (voice, true));
+        d["communication_disabled_until"] = Value::Null;
+        s.handle("GUILD_MEMBER_UPDATE", &d, &p);
+        assert!(!s.timed_out(g, demo::TOM));
     }
 }

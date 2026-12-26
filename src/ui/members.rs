@@ -136,6 +136,7 @@ impl App {
         if r.clicked() {
             actions.push(Action::Profile(u.clone()));
         }
+        self.person_menu(&r, u, guild, false, actions);
     }
 }
 

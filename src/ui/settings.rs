@@ -12,7 +12,7 @@ impl App {
                 ui.label(RichText::new("Paramètres").size(18.0).family(bold()).color(pal().strong));
                 ui.add_space(10.0);
                 for (t, name) in
-                    [(Tab::Account, "Mon compte"), (Tab::Extensions, "Extensions"), (Tab::Voice, "Voix et vidéo"), (Tab::About, "À propos")]
+                    [(Tab::Account, "Mon compte"), (Tab::Profile, "Profil"), (Tab::Extensions, "Extensions"), (Tab::Voice, "Voix et vidéo"), (Tab::About, "À propos")]
                 {
                     let b = egui::Button::new(name).selected(tab == t).frame_when_inactive(tab == t).right_text("");
                     if ui.add_sized([ui.available_width(), 34.0], b).clicked() {
@@ -29,9 +29,10 @@ impl App {
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(pal().main).inner_margin(28)).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt(tab as u8).auto_shrink([false, false]).show(ui, |ui| {
-                ui.set_max_width(720.0);
+                ui.set_max_width(if tab == Tab::Profile { 900.0 } else { 720.0 });
                 match tab {
                     Tab::Account => self.account(ui, actions),
+                    Tab::Profile => self.edit_profile(ui, actions),
                     Tab::Extensions => self.extensions(ui),
                     Tab::Voice => self.voice_settings(ui, actions),
                     Tab::About => about(ui),
@@ -51,6 +52,10 @@ impl App {
                 badges(ui, self.plugins.badges(me, me.id), 20.0);
             });
         });
+        ui.add_space(12.0);
+        if ui.button("Modifier le profil").clicked() {
+            actions.push(Action::Settings(Some(Tab::Profile)));
+        }
         ui.add_space(20.0);
         if ui.button(RichText::new("Se déconnecter").color(RED)).clicked() {
             actions.push(Action::Logout);

@@ -31,7 +31,7 @@ const COMMON: [(&str, &str); 72] = [
 ];
 
 /// Minuscules sans accents, pour chercher « fete » comme « fête ».
-fn plain(s: &str) -> String {
+pub fn plain(s: &str) -> String {
     s.to_lowercase()
         .chars()
         .map(|c| match c {

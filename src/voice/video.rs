@@ -42,16 +42,33 @@ pub struct Quality {
     pub height: u32,
     pub fps: u32,
     pub cursor: bool,
+    /// Partager aussi le son du PC.
+    pub sound: bool,
+    pub mode: Mode,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    /// Le plus fluide possible.
+    Game,
+    /// Le plus net possible, 15 images par seconde.
+    Text,
+    Custom,
 }
 impl Default for Quality {
     fn default() -> Self {
-        Self { height: 720, fps: FPS, cursor: true }
+        Self { height: 720, fps: FPS, cursor: true, sound: true, mode: Mode::Game }
     }
 }
 impl Quality {
     /// Ramène aux limites de Discord pour ce compte et ce serveur.
     pub fn capped(self, (height, fps): (u32, u32)) -> Self {
-        Self { height: self.height.clamp(480, height), fps: self.fps.clamp(5, fps), ..self }
+        let (h, f) = match self.mode {
+            // En 1440p, l'encodage n'atteint pas 60 images par seconde.
+            Mode::Game => (height.min(1080), fps),
+            Mode::Text => (height, 15),
+            Mode::Custom => (self.height, self.fps),
+        };
+        Self { height: h.clamp(480, height), fps: f.clamp(5, fps), ..self }
     }
     fn bitrate(&self) -> u32 {
         // 4 Mbit/s en 720p à 30 images/s ; le reste grandit moins vite que le nombre de pixels.
@@ -217,9 +234,24 @@ pub fn start(
         }
         h.frames.lock().unwrap().remove(&key);
     });
+    // Convertir pendant que l'image d'avant s'encode : les deux à la suite dépasseraient 1/60 s.
+    let ready: Arc<Mutex<Option<YUVBuffer>>> = Default::default();
+    let (st, next) = (stop.clone(), ready.clone());
+    std::thread::spawn(move || {
+        while !st.load(Relaxed) {
+            let raw = slot.lock().unwrap().take();
+            let Some(raw) = raw else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let (w, h) = fit(raw.w, raw.h, q.height);
+            let yuv = to_i420(&raw, w, h);
+            *next.lock().unwrap() = Some(yuv);
+        }
+    });
     let st = stop.clone();
     std::thread::spawn(move || {
-        if let Err(e) = encode_loop(&hub, (q, bitrate), key, &slot, &st, &force_key, out) {
+        if let Err(e) = encode_loop(&hub, (q, bitrate), key, &ready, &st, &force_key, out) {
             hub.warn(format!("Encodage vidéo : {e}"));
         }
     });
@@ -230,7 +262,7 @@ fn encode_loop(
     hub: &Hub,
     (q, bitrate): (Quality, u32),
     key: Key,
-    slot: &Slot,
+    ready: &Mutex<Option<YUVBuffer>>,
     stop: &AtomicBool,
     force_key: &AtomicBool,
     out: UnboundedSender<Ctl>,
@@ -242,16 +274,16 @@ fn encode_loop(
     while !stop.load(Relaxed) {
         next = (next + period).max(Instant::now());
         std::thread::sleep(next - Instant::now());
-        let raw = slot.lock().unwrap().take();
-        let fresh = raw.is_some();
-        if let Some(raw) = raw {
-            let (w, h) = fit(raw.w, raw.h, q.height);
+        let new = ready.lock().unwrap().take();
+        let fresh = new.is_some();
+        if let Some(yuv) = new {
+            let (w, h) = yuv.dimensions();
             if (w, h) != size {
                 size = (w, h);
                 let _ = out.send(Ctl::VideoOn { w, h, bitrate, fps: q.fps });
                 force_key.store(true, Relaxed);
             }
-            last = Some(to_i420(&raw, w, h));
+            last = Some(yuv);
         }
         let Some(yuv) = &last else { continue };
         let wants_key = force_key.swap(false, Relaxed);
@@ -472,8 +504,10 @@ pub mod tests {
         check(&Frame { w, h, rgba, serial: 0 });
         assert_eq!(fit(601, 999, 720).0 % 2, 0);
         assert_eq!((fit(2560, 1440, 1080), fit(800, 600, 1080)), ((1920, 1080), (800, 600)));
-        let q = Quality { height: 1080, fps: 60, cursor: false };
-        assert_eq!(q.capped((720, 30)), Quality { height: 720, fps: 30, cursor: false });
+        let q = Quality { height: 1080, fps: 60, cursor: false, sound: true, mode: Mode::Custom };
+        assert_eq!(q.capped((720, 30)), Quality { height: 720, fps: 30, ..q });
+        assert_eq!(Quality { mode: Mode::Game, ..q }.capped((1440, 60)).height, 1080);
+        assert_eq!(Quality { mode: Mode::Text, ..q }.capped((1440, 60)), Quality { height: 1440, fps: 15, mode: Mode::Text, ..q });
         assert!(q.bitrate() > Quality::default().bitrate() && q.bitrate() < 12_000_000);
     }
 }

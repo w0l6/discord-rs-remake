@@ -8,6 +8,12 @@ pub const VIEW_CHANNEL: u64 = 1 << 10;
 pub const ADMINISTRATOR: u64 = 1 << 3;
 pub const ADD_REACTIONS: u64 = 1 << 6;
 pub const ATTACH_FILES: u64 = 1 << 15;
+pub const KICK_MEMBERS: u64 = 1 << 1;
+pub const BAN_MEMBERS: u64 = 1 << 2;
+pub const MUTE_MEMBERS: u64 = 1 << 22;
+pub const DEAFEN_MEMBERS: u64 = 1 << 23;
+pub const MOVE_MEMBERS: u64 = 1 << 24;
+pub const MODERATE_MEMBERS: u64 = 1 << 40;
 
 pub fn id(v: &Value) -> Id {
     v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64()).unwrap_or(0)
@@ -17,6 +23,15 @@ pub fn text(v: &Value) -> String {
 }
 pub fn list(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+/// Texte utilisable dans une adresse ou un en-tête HTTP.
+pub fn escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 /// Date (ms Unix) contenue dans un identifiant Discord.
 pub fn snowflake_ms(id: Id) -> i64 {
@@ -56,6 +71,8 @@ impl User {
     }
     pub fn avatar_url(&self) -> String {
         match &self.avatar {
+            // Aperçu d'une image pas encore envoyée.
+            Some(a) if a.contains("://") => a.clone(),
             Some(a) => format!("https://cdn.discordapp.com/avatars/{}/{a}.png?size=160", self.id),
             None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (self.id >> 22) % 6),
         }
@@ -102,12 +119,7 @@ impl Emoji {
     /// Forme attendue dans l'adresse de l'API.
     pub fn path(&self) -> String {
         let raw = if self.id == 0 { self.name.clone() } else { format!("{}:{}", self.name, self.id) };
-        raw.bytes()
-            .map(|b| match b {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'~' => (b as char).to_string(),
-                _ => format!("%{b:02X}"),
-            })
-            .collect()
+        escape(&raw)
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -294,15 +306,41 @@ impl Presence {
     }
 }
 
+/// Lien avec une personne.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Bond {
+    Friend,
+    Blocked,
+    /// Demande reçue.
+    Incoming,
+    /// Demande envoyée.
+    Outgoing,
+}
+impl Bond {
+    pub fn parse(v: &Value) -> Option<Self> {
+        Some(match v["type"].as_u64()? {
+            1 => Self::Friend,
+            2 => Self::Blocked,
+            3 => Self::Incoming,
+            4 => Self::Outgoing,
+            _ => return None,
+        })
+    }
+}
+
 /// Pseudo et rôles d'une personne dans un serveur.
 #[derive(Clone, Default, Debug)]
 pub struct Member {
     pub nick: Option<String>,
     pub roles: Vec<Id>,
+    /// Fin de l'exclusion temporaire, en ms Unix ; 0 sans exclusion.
+    pub timeout: i64,
 }
 impl Member {
     pub fn parse(v: &Value) -> Self {
-        Self { nick: v["nick"].as_str().map(Into::into), roles: list(&v["roles"]).iter().map(id).collect() }
+        let until = v["communication_disabled_until"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+        let timeout = until.map_or(0, |t| t.timestamp_millis());
+        Self { nick: v["nick"].as_str().map(Into::into), roles: list(&v["roles"]).iter().map(id).collect(), timeout }
     }
 }
 
@@ -316,6 +354,8 @@ pub struct Profile {
     pub color: Option<u32>,
     /// Couleur du thème de profil, offert par Nitro.
     pub theme: Option<u32>,
+    pub themes: Option<[u32; 2]>,
+    pub accent: Option<u32>,
     /// (description, image)
     pub badges: Vec<(String, String)>,
     pub mutual_guilds: Vec<Id>,
@@ -342,6 +382,11 @@ impl Profile {
                 .or(meta["accent_color"].as_u64())
                 .or(v["user"]["accent_color"].as_u64())
                 .map(|c| c as u32),
+            themes: meta["theme_colors"][0]
+                .as_u64()
+                .zip(meta["theme_colors"][1].as_u64())
+                .map(|(a, b)| [a as u32, b as u32]),
+            accent: meta["accent_color"].as_u64().or(v["user"]["accent_color"].as_u64()).map(|c| c as u32),
             theme: meta["theme_colors"][0].as_u64().map(|c| c as u32),
             badges: list(&v["badges"])
                 .iter()

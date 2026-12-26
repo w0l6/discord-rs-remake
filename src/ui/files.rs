@@ -68,7 +68,7 @@ impl App {
         while let Ok(found) = self.inbox.1.try_recv() {
             self.attach(found);
         }
-        if self.settings.is_some() {
+        if self.settings.is_some() || self.find.is_some() {
             return;
         }
         let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());

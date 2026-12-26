@@ -146,6 +146,11 @@ pub mod ic {
     pub const CLOSE: &str = "\u{E711}";
     pub const FORUM: &str = "\u{E8F2}";
     pub const NEWS: &str = "\u{E789}";
+    pub const SEARCH: &str = "\u{E721}";
+    pub const CHECK: &str = "\u{E73E}";
+    pub const TROPHY: &str = "\u{E734}";
+    pub const REFRESH: &str = "\u{E72C}";
+    pub const UNBLOCK: &str = "\u{E785}";
 }
 pub fn icons() -> FontFamily {
     FontFamily::Name("icons".into())
@@ -255,6 +260,17 @@ pub fn paint_avatar_status(ui: &Ui, rect: Rect, u: &User, status: &str, back: Co
 pub fn heading(ui: &mut Ui, s: &str) {
     ui.add_space(12.0);
     ui.label(RichText::new(s).size(12.5).family(bold()).color(pal().strong));
+}
+
+/// Image recadrée au centre pour remplir `rect`, sans l'étirer.
+pub fn cover(ui: &Ui, url: String, rect: Rect, radius: egui::CornerRadius) {
+    let mut img = egui::Image::new(url).corner_radius(radius).show_loading_spinner(false);
+    let Ok(state) = img.load_for_size(ui.ctx(), rect.size()) else { return };
+    if let Some(size) = state.size() {
+        let k = (rect.width() / size.x).max(rect.height() / size.y);
+        img = img.uv(Rect::from_center_size(egui::pos2(0.5, 0.5), rect.size() / (size * k)));
+    }
+    img.maintain_aspect_ratio(false).paint_at(ui, rect);
 }
 
 /// Nom avec étiquette de serveur éventuelle.
