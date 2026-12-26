@@ -4,6 +4,16 @@ Client Discord natif en Rust (egui), sans Electron ni navigateur intégré, avec
 
 > Client non officiel, contraire aux conditions d'utilisation de Discord : le compte utilisé peut être suspendu. Teste avec un compte secondaire.
 
+## Problème connu : compte signalé pour spam
+
+Le 26 décembre 2026, le compte utilisé pour les essais a été signalé pour spam par Discord. Environ quatre minutes après la connexion, la gateway a fermé la session (code 4003), puis refusé le token (code 4004).
+
+- **Cause exacte** : inconnue. Le journal ne garde que les erreurs, il ne permet donc pas de la prouver.
+- **Piste la plus probable** : la détection d'un client non officiel, qui s'annonce comme « FaultCord » et charge automatiquement l'historique, les profils, les membres et les invitations.
+- **Messages** : dans le code, un message ne part que sur une action de l'utilisateur. Aucun envoi en boucle n'a été trouvé.
+
+N'utilise pas FaultCord avec un compte auquel tu tiens. Le mode `--demo` ne se connecte à aucun compte.
+
 ## Lancer
 
 ```
