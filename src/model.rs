@@ -6,6 +6,8 @@ pub type Id = u64;
 
 pub const VIEW_CHANNEL: u64 = 1 << 10;
 pub const ADMINISTRATOR: u64 = 1 << 3;
+pub const ADD_REACTIONS: u64 = 1 << 6;
+pub const ATTACH_FILES: u64 = 1 << 15;
 
 pub fn id(v: &Value) -> Id {
     v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64()).unwrap_or(0)
@@ -29,6 +31,10 @@ pub struct User {
     pub avatar: Option<String>,
     pub flags: u64,
     pub bot: bool,
+    /// Formule Nitro : 2 pour la complète.
+    pub premium: u64,
+    /// Étiquette de serveur : (serveur, image, texte).
+    pub tag: Option<(Id, String, String)>,
 }
 impl User {
     pub fn parse(v: &Value) -> Self {
@@ -39,6 +45,10 @@ impl User {
             avatar: v["avatar"].as_str().map(Into::into),
             flags: v["public_flags"].as_u64().or(v["flags"].as_u64()).unwrap_or(0),
             bot: v["bot"].as_bool().unwrap_or(false),
+            premium: v["premium_type"].as_u64().unwrap_or(0),
+            tag: Some(&v["primary_guild"])
+                .filter(|t| t["identity_enabled"].as_bool() == Some(true) && t["tag"].is_string())
+                .map(|t| (id(&t["identity_guild_id"]), text(&t["badge"]), text(&t["tag"]))),
         }
     }
     pub fn display(&self) -> &str {
@@ -46,7 +56,7 @@ impl User {
     }
     pub fn avatar_url(&self) -> String {
         match &self.avatar {
-            Some(a) => format!("https://cdn.discordapp.com/avatars/{}/{a}.png?size=80", self.id),
+            Some(a) => format!("https://cdn.discordapp.com/avatars/{}/{a}.png?size=160", self.id),
             None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (self.id >> 22) % 6),
         }
     }
@@ -58,6 +68,53 @@ pub struct Attachment {
     pub url: String,
     pub preview: String,
     pub size: Option<(f32, f32)>,
+}
+
+/// Emoji Unicode (`id` nul) ou emoji de serveur.
+#[derive(Clone, Default, Debug)]
+pub struct Emoji {
+    pub id: Id,
+    pub name: String,
+}
+impl PartialEq for Emoji {
+    /// Un emoji de serveur peut être renommé : seul son identifiant compte.
+    fn eq(&self, o: &Self) -> bool {
+        self.id == o.id && (self.id != 0 || self.name == o.name)
+    }
+}
+impl Emoji {
+    pub fn parse(v: &Value) -> Self {
+        Self { id: id(&v["id"]), name: text(&v["name"]) }
+    }
+    pub fn unicode(s: &str) -> Self {
+        Self { id: 0, name: s.into() }
+    }
+    pub fn url(&self) -> String {
+        if self.id != 0 {
+            return format!("https://cdn.discordapp.com/emojis/{}.png?size=48", self.id);
+        }
+        // Twemoji ne garde le sélecteur FE0F que dans les séquences composées.
+        let joined = self.name.contains('\u{200D}');
+        let codes: Vec<String> =
+            self.name.chars().filter(|c| joined || *c != '\u{FE0F}').map(|c| format!("{:x}", c as u32)).collect();
+        format!("https://cdn.jsdelivr.net/gh/jdecked/twemoji@15.1.0/assets/72x72/{}.png", codes.join("-"))
+    }
+    /// Forme attendue dans l'adresse de l'API.
+    pub fn path(&self) -> String {
+        let raw = if self.id == 0 { self.name.clone() } else { format!("{}:{}", self.name, self.id) };
+        raw.bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'~' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reaction {
+    pub emoji: Emoji,
+    pub count: u64,
+    pub me: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -73,6 +130,7 @@ pub struct Message {
     pub embeds: Vec<(String, String)>,
     pub reply: Option<(String, String)>,
     pub mentions: HashMap<Id, String>,
+    pub reactions: Vec<Reaction>,
     /// Renseignés par MessageLogger.
     pub deleted: bool,
     pub history: Vec<String>,
@@ -113,6 +171,14 @@ impl Message {
                 .iter()
                 .map(User::parse)
                 .map(|u| (u.id, u.display().to_owned()))
+                .collect(),
+            reactions: list(&v["reactions"])
+                .iter()
+                .map(|r| Reaction {
+                    emoji: Emoji::parse(&r["emoji"]),
+                    count: r["count"].as_u64().unwrap_or(1),
+                    me: r["me"].as_bool() == Some(true) || r["me_burst"].as_bool() == Some(true),
+                })
                 .collect(),
             deleted: false,
             history: vec![],
@@ -185,6 +251,9 @@ impl Channel {
 #[derive(Clone, Debug)]
 pub struct Role {
     pub name: String,
+    /// 0 : pas de couleur.
+    pub color: u32,
+    pub position: i64,
     pub permissions: u64,
 }
 
@@ -194,12 +263,110 @@ pub struct Guild {
     pub name: String,
     pub icon: Option<String>,
     pub owner: Id,
+    /// Niveau de boost.
+    pub tier: u64,
     pub roles: HashMap<Id, Role>,
+    /// Emojis fixes utilisables ; les animés demandent Nitro.
+    pub emojis: Vec<Emoji>,
     /// `None` tant que Discord ne nous a pas donné nos rôles.
     pub my_roles: Option<Vec<Id>>,
 }
 impl Guild {
     pub fn icon_url(&self) -> Option<String> {
         self.icon.as_ref().map(|i| format!("https://cdn.discordapp.com/icons/{}/{i}.png?size=96", self.id))
+    }
+}
+
+/// Présence d'une personne : `online`, `idle`, `dnd` ou `offline`.
+#[derive(Clone, Default, Debug)]
+pub struct Presence {
+    pub status: String,
+    pub custom: String,
+}
+impl Presence {
+    pub fn parse(v: &Value) -> Self {
+        let custom = list(&v["activities"]).iter().find(|a| a["type"].as_u64() == Some(4));
+        let custom = custom.map(|a| {
+            let emoji = if a["emoji"]["id"].is_string() { "" } else { a["emoji"]["name"].as_str().unwrap_or("") };
+            format!("{emoji} {}", a["state"].as_str().unwrap_or("")).trim().to_owned()
+        });
+        Self { status: text(&v["status"]), custom: custom.unwrap_or_default() }
+    }
+}
+
+/// Pseudo et rôles d'une personne dans un serveur.
+#[derive(Clone, Default, Debug)]
+pub struct Member {
+    pub nick: Option<String>,
+    pub roles: Vec<Id>,
+}
+impl Member {
+    pub fn parse(v: &Value) -> Self {
+        Self { nick: v["nick"].as_str().map(Into::into), roles: list(&v["roles"]).iter().map(id).collect() }
+    }
+}
+
+/// Profil complet, chargé à la demande.
+#[derive(Clone, Default, Debug)]
+pub struct Profile {
+    pub user: User,
+    pub bio: String,
+    pub pronouns: String,
+    pub banner: Option<String>,
+    pub color: Option<u32>,
+    /// Couleur du thème de profil, offert par Nitro.
+    pub theme: Option<u32>,
+    /// (description, image)
+    pub badges: Vec<(String, String)>,
+    pub mutual_guilds: Vec<Id>,
+    pub mutual_friends: u64,
+    /// (service, nom)
+    pub accounts: Vec<(String, String)>,
+}
+impl Profile {
+    pub fn parse(v: &Value) -> Self {
+        let (user, meta) = (User::parse(&v["user"]), &v["user_profile"]);
+        // Le profil propre au serveur l'emporte quand il est rempli.
+        let pick = |k: &str| {
+            let own = v["guild_member_profile"][k].as_str().filter(|s| !s.is_empty());
+            own.or(meta[k].as_str()).or(v["user"][k].as_str()).filter(|s| !s.is_empty()).map(str::to_owned)
+        };
+        let guild_banner = v["guild_member_profile"]["banner"].is_string();
+        let hash = if guild_banner { None } else { pick("banner") };
+        Self {
+            banner: hash.map(|h| format!("https://cdn.discordapp.com/banners/{}/{h}.png?size=600", user.id)),
+            bio: pick("bio").unwrap_or_default(),
+            pronouns: pick("pronouns").unwrap_or_default(),
+            color: meta["theme_colors"][0]
+                .as_u64()
+                .or(meta["accent_color"].as_u64())
+                .or(v["user"]["accent_color"].as_u64())
+                .map(|c| c as u32),
+            theme: meta["theme_colors"][0].as_u64().map(|c| c as u32),
+            badges: list(&v["badges"])
+                .iter()
+                .map(|b| {
+                    let icon = text(&b["icon"]);
+                    (text(&b["description"]), format!("https://cdn.discordapp.com/badge-icons/{icon}.png"))
+                })
+                .collect(),
+            mutual_guilds: list(&v["mutual_guilds"]).iter().map(|g| id(&g["id"])).collect(),
+            mutual_friends: v["mutual_friends_count"].as_u64().unwrap_or(0),
+            accounts: list(&v["connected_accounts"]).iter().map(|c| (text(&c["type"]), text(&c["name"]))).collect(),
+            user,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emoji_addresses() {
+        let heart = Emoji::unicode("❤️");
+        assert!(heart.url().ends_with("/2764.png"));
+        assert_eq!(heart.path(), "%E2%9D%A4%EF%B8%8F");
+        assert_eq!(Emoji { id: 12, name: "chat_1".into() }.path(), "chat_1%3A12");
     }
 }

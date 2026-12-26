@@ -24,7 +24,7 @@ use tokio::{
     sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
 };
-use video::{Capture, Source};
+use video::{Capture, Quality, Source};
 
 /// Flux vidéo affichable : caméra ou partage d'écran d'une personne.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -47,6 +47,7 @@ pub struct Config {
     pub gate: f32,
     pub camera: u32,
     pub volumes: HashMap<Id, f32>,
+    pub share: Quality,
 }
 impl Config {
     pub fn load(path: Option<&PathBuf>) -> Self {
@@ -55,7 +56,14 @@ impl Config {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let volumes = v["volumes"].as_object().into_iter().flatten();
+        let base = Quality::default();
+        let n = |k: &str, or: u32| v[k].as_u64().map_or(or, |n| n as u32);
         Self {
+            share: Quality {
+                height: n("share_height", base.height).clamp(480, 1080),
+                fps: n("share_fps", base.fps).clamp(5, 60),
+                cursor: v["share_cursor"].as_bool().unwrap_or(true),
+            },
             input: v["input"].as_str().map(Into::into),
             output: v["output"].as_str().map(Into::into),
             gate: v["gate"].as_f64().unwrap_or(-50.0) as f32,
@@ -66,7 +74,8 @@ impl Config {
     pub fn save(&self, path: &PathBuf) -> std::io::Result<()> {
         let volumes: HashMap<String, f32> = self.volumes.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         let v = json!({"input": self.input, "output": self.output, "gate": self.gate,
-                       "camera": self.camera, "volumes": volumes});
+                       "camera": self.camera, "volumes": volumes, "share_height": self.share.height,
+                       "share_fps": self.share.fps, "share_cursor": self.share.cursor});
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
@@ -139,6 +148,8 @@ pub enum VoiceCmd {
     RestartAudio,
     Camera(Option<Source>),
     Share(Option<Source>),
+    /// Réglages du partage modifiés dans le `Hub` : relance la capture sans couper le partage.
+    ShareQuality,
     Watch(Id),
     Unwatch(Id),
 }
@@ -348,6 +359,14 @@ impl Manager {
                 if source.is_some() {
                     self.streams.insert(key, Stream::new(source));
                     self.gw(18, create);
+                }
+            }
+            VoiceCmd::ShareQuality => {
+                let Some(s) = self.stream_key(self.me).and_then(|k| self.streams.get_mut(&k)) else { return };
+                if let (Some(src), Some(l), Some(old)) = (&s.source, &s.link, s.capture.take()) {
+                    drop(old);
+                    let k = Key { stream: true, user: self.me };
+                    s.capture = Some(video::start(self.hub.clone(), src.clone(), k, l.tx.clone(), l.force_key.clone()));
                 }
             }
             VoiceCmd::Watch(user) => {

@@ -1,5 +1,10 @@
 //! État local, mis à jour par les événements de la gateway.
-use crate::{model::*, plugins::Plugins};
+use crate::{
+    members::MemberList,
+    model::*,
+    plugins::Plugins,
+    proto::{Folder, Settings},
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -18,7 +23,17 @@ pub struct Store {
     pub me: User,
     pub users: HashMap<Id, User>,
     pub guilds: HashMap<Id, Guild>,
+    /// Dans l'ordre d'arrivée ; voir `rail` pour l'ordre affiché.
     pub guild_order: Vec<Id>,
+    pub settings: Settings,
+    pub presences: HashMap<Id, Presence>,
+    pub members: HashMap<(Id, Id), Member>,
+    /// Par serveur et identifiant de liste.
+    pub lists: HashMap<(Id, String), MemberList>,
+    pub profiles: HashMap<Id, Profile>,
+    pub mentions: HashMap<Id, u64>,
+    /// Serveurs et salons en sourdine.
+    pub muted: HashSet<Id>,
     pub channels: HashMap<Id, Channel>,
     pub messages: HashMap<Id, BTreeMap<Id, Message>>,
     pub loaded: HashSet<Id>,
@@ -75,6 +90,44 @@ impl Store {
             "CHANNEL_DELETE" => {
                 self.channels.remove(&id(&d["id"]));
             }
+            "USER_SETTINGS_PROTO_UPDATE" if d["settings"]["type"].as_u64() == Some(1) => {
+                self.settings.merge(&text(&d["settings"]["proto"]));
+                self.own_presence();
+            }
+            "SESSIONS_REPLACE" => self.on_sessions(d),
+            "PRESENCE_UPDATE" => {
+                self.presences.insert(id(&d["user"]["id"]), Presence::parse(d));
+            }
+            "GUILD_MEMBERS_CHUNK" => {
+                for m in list(&d["members"]) {
+                    self.add_member(id(&d["guild_id"]), m);
+                }
+            }
+            "GUILD_MEMBER_LIST_UPDATE" => {
+                let guild = id(&d["guild_id"]);
+                for op in list(&d["ops"]) {
+                    for item in list(&op["items"]).iter().chain([&op["item"]]) {
+                        let m = &item["member"];
+                        if !m.is_object() {
+                            continue;
+                        }
+                        self.add_member(guild, m);
+                        let user = id(&m["user"]["id"]);
+                        // Notre propre statut vient de nos réglages, plus précis.
+                        if m["presence"].is_object() && user != self.me.id {
+                            self.presences.insert(user, Presence::parse(&m["presence"]));
+                        }
+                    }
+                }
+                self.lists.entry((guild, text(&d["id"]))).or_default().apply(d);
+            }
+            "MESSAGE_ACK" => {
+                let c = id(&d["channel_id"]);
+                if self.channels.get(&c).is_none_or(|x| x.last_message <= id(&d["message_id"])) {
+                    self.unread.remove(&c);
+                    self.mentions.remove(&c);
+                }
+            }
             "VOICE_STATE_UPDATE" => self.on_voice(d, id(&d["guild_id"])),
             "CALL_CREATE" | "CALL_UPDATE" => {
                 let c = id(&d["channel_id"]);
@@ -93,8 +146,24 @@ impl Store {
                 }
                 if m.channel != self.open && m.author.id != self.me.id {
                     self.unread.insert(m.channel);
+                    let private = self.channels.get(&m.channel).is_some_and(|c| c.guild == 0);
+                    if private || m.mentions.contains_key(&self.me.id) {
+                        *self.mentions.entry(m.channel).or_default() += 1;
+                    }
+                }
+                if d["member"].is_object() {
+                    self.members.insert((id(&d["guild_id"]), m.author.id), Member::parse(&d["member"]));
                 }
                 self.messages.entry(m.channel).or_default().insert(m.id, m);
+            }
+            "MESSAGE_REACTION_ADD"
+            | "MESSAGE_REACTION_REMOVE"
+            | "MESSAGE_REACTION_REMOVE_ALL"
+            | "MESSAGE_REACTION_REMOVE_EMOJI" => self.on_reaction(event, d),
+            "GUILD_EMOJIS_UPDATE" => {
+                if let Some(g) = self.guilds.get_mut(&id(&d["guild_id"])) {
+                    g.emojis = parse_emojis(&d["emojis"]);
+                }
             }
             "MESSAGE_UPDATE" => self.on_edit(d, plugins),
             "MESSAGE_DELETE" => self.on_delete(id(&d["channel_id"]), id(&d["id"]), plugins),
@@ -120,13 +189,123 @@ impl Store {
         for (i, g) in list(&d["guilds"]).iter().enumerate() {
             self.add_guild(g, &d["merged_members"][i]);
         }
-        let wanted: Vec<Id> = list(&d["user_settings"]["guild_positions"]).iter().map(id).collect();
-        self.guild_order.sort_by_key(|g| wanted.iter().position(|w| w == g).unwrap_or(usize::MAX));
+        self.settings = Settings::default();
+        self.settings.merge(&text(&d["user_settings_proto"]));
+        if self.settings.folders.is_empty() {
+            // Ancien format, encore envoyé à certains comptes.
+            let old = &d["user_settings"];
+            let folder = |f: &Value| Folder {
+                guilds: list(&f["guild_ids"]).iter().map(id).collect(),
+                id: (!f["id"].is_null()).then(|| f["id"].as_i64().unwrap_or(0) as u64),
+                name: text(&f["name"]),
+                color: f["color"].as_u64().map(|c| c as u32),
+            };
+            self.settings.folders = list(&old["guild_folders"]).iter().map(folder).collect();
+            if self.settings.folders.is_empty() {
+                let one = |g: &Value| Folder { guilds: vec![id(g)], ..Default::default() };
+                self.settings.folders = list(&old["guild_positions"]).iter().map(one).collect();
+            }
+        }
+        self.presences.clear();
+        self.lists.clear();
+        for p in list(&d["presences"]).iter().chain(list(&d["merged_presences"]["friends"])) {
+            let user = id(&p["user"]["id"]).max(id(&p["user_id"]));
+            self.presences.insert(user, Presence::parse(p));
+        }
+        self.on_sessions(&d["sessions"]);
         for c in list(&d["private_channels"]) {
             let c = Channel::parse(c, 0, &self.users);
             self.channels.insert(c.id, c);
         }
+        self.read_states(d);
         self.ready = true;
+    }
+
+    /// Non lus et sourdines tels que Discord les connaît.
+    fn read_states(&mut self, d: &Value) {
+        // Selon la version, une liste ou un objet `{entries: […]}`.
+        let entries = |v: &Value| list(if v.is_array() { v } else { &v["entries"] }).to_vec();
+        self.muted.clear();
+        for g in entries(&d["user_guild_settings"]) {
+            let muted = |v: &Value| v["muted"].as_bool() == Some(true);
+            if muted(&g) {
+                self.muted.insert(id(&g["guild_id"]));
+            }
+            let quiet = list(&g["channel_overrides"]).iter().filter(|c| muted(c)).map(|c| id(&c["channel_id"]));
+            self.muted.extend(quiet);
+        }
+        self.unread.clear();
+        self.mentions.clear();
+        for r in entries(&d["read_state"]) {
+            let Some(c) = self.channels.get(&id(&r["id"])) else { continue };
+            if c.is_text() && c.last_message > id(&r["last_message_id"]) {
+                self.unread.insert(c.id);
+            }
+            if let Some(n) = r["mention_count"].as_u64().filter(|n| *n > 0) {
+                self.mentions.insert(c.id, n);
+            }
+        }
+    }
+
+    fn on_sessions(&mut self, all: &Value) {
+        let all = list(all);
+        let main = all.iter().find(|s| s["session_id"] == "all").or(all.first());
+        if let Some(s) = main {
+            self.presences.insert(self.me.id, Presence::parse(s));
+        }
+        self.own_presence();
+    }
+    /// Notre statut choisi l'emporte sur celui, technique, de la session.
+    fn own_presence(&mut self) {
+        let p = self.presences.entry(self.me.id).or_default();
+        if !self.settings.status.is_empty() && self.settings.status != "unknown" {
+            p.status = self.settings.status.clone();
+        }
+        if !self.settings.custom.is_empty() {
+            p.custom = self.settings.custom.clone();
+        }
+    }
+
+    fn add_member(&mut self, guild: Id, m: &Value) {
+        let user = id(&m["user"]["id"]).max(id(&m["user_id"]));
+        if m["user"]["username"].is_string() {
+            self.users.insert(user, User::parse(&m["user"]));
+        }
+        self.members.insert((guild, user), Member::parse(m));
+    }
+
+    /// Colonne des serveurs, dossiers compris, dans l'ordre choisi sur Discord.
+    pub fn rail(&self) -> Vec<Folder> {
+        let placed: HashSet<Id> = self.settings.folders.iter().flat_map(|f| &f.guilds).copied().collect();
+        // Discord met tout en haut les serveurs qu'on vient de rejoindre.
+        let new = self.guild_order.iter().filter(|g| !placed.contains(g));
+        let mut out: Vec<Folder> =
+            new.map(|g| Folder { guilds: vec![*g], ..Default::default() }).collect();
+        for f in &self.settings.folders {
+            let guilds: Vec<Id> = f.guilds.iter().copied().filter(|g| self.guilds.contains_key(g)).collect();
+            if !guilds.is_empty() {
+                out.push(Folder { guilds, ..f.clone() });
+            }
+        }
+        out
+    }
+    /// (non lu, mentions) d'un serveur.
+    pub fn activity(&self, guild: Id) -> (bool, u64) {
+        let here = |c: &&Id| self.channels.get(*c).is_some_and(|x| x.guild == guild);
+        let loud = |c: &&Id| !self.muted.contains(*c) && self.channels.get(*c).is_some_and(|x| self.can_view(x));
+        let unread = !self.muted.contains(&guild) && self.unread.iter().filter(here).any(|c| loud(&c));
+        (unread, self.mentions.iter().filter(|(c, _)| here(c)).map(|(_, n)| n).sum())
+    }
+    /// Pseudo et couleur d'une personne dans un serveur.
+    pub fn look(&self, guild: Id, user: &User) -> (String, Option<u32>) {
+        let Some(m) = self.members.get(&(guild, user.id)) else { return (user.display().to_owned(), None) };
+        let roles = self.guilds.get(&guild).map(|g| &g.roles);
+        let colored = m.roles.iter().filter_map(|r| roles?.get(r)).filter(|r| r.color != 0);
+        let color = colored.max_by_key(|r| r.position).map(|r| r.color);
+        (m.nick.clone().unwrap_or_else(|| user.display().to_owned()), color)
+    }
+    pub fn status(&self, user: Id) -> &str {
+        self.presences.get(&user).map_or("offline", |p| p.status.as_str())
     }
 
     fn add_guild(&mut self, v: &Value, merged: &Value) {
@@ -146,15 +325,17 @@ impl Store {
             name: text(&p["name"]),
             icon: p["icon"].as_str().map(Into::into),
             owner: id(&p["owner_id"]),
+            tier: p["premium_tier"].as_u64().unwrap_or(0),
             roles: list(&v["roles"]).iter().map(parse_role).collect(),
+            emojis: parse_emojis(&v["emojis"]),
             my_roles,
         };
         for c in list(&v["channels"]) {
             let c = Channel::parse(c, gid, &self.users);
             self.channels.insert(c.id, c);
         }
-        for u in list(&v["members"]).iter().map(|m| &m["user"]).filter(|u| u["username"].is_string()) {
-            self.users.insert(id(&u["id"]), User::parse(u));
+        for m in list(&v["members"]).iter().chain(list(merged)) {
+            self.add_member(gid, m);
         }
         for s in list(&v["voice_states"]) {
             self.on_voice(s, gid);
@@ -218,12 +399,44 @@ impl Store {
             let mut new = Message::parse(d);
             new.nick = new.nick.or(old.nick.take());
             new.reply = new.reply.or(old.reply.take());
+            if !d["reactions"].is_array() {
+                new.reactions = std::mem::take(&mut old.reactions);
+            }
             new.history = std::mem::take(&mut old.history);
             new.deleted = old.deleted;
             if new.content != old.content {
                 plugins.message_edited(old, &mut new);
             }
             *old = new;
+        }
+    }
+
+    fn on_reaction(&mut self, event: &str, d: &Value) {
+        let mine = id(&d["user_id"]) == self.me.id;
+        let msgs = self.messages.get_mut(&id(&d["channel_id"]));
+        let Some(m) = msgs.and_then(|c| c.get_mut(&id(&d["message_id"]))) else { return };
+        let emoji = Emoji::parse(&d["emoji"]);
+        let at = m.reactions.iter().position(|r| r.emoji == emoji);
+        match (event, at) {
+            ("MESSAGE_REACTION_REMOVE_ALL", _) => m.reactions.clear(),
+            ("MESSAGE_REACTION_REMOVE_EMOJI", Some(i)) => {
+                m.reactions.remove(i);
+            }
+            ("MESSAGE_REACTION_ADD", None) => m.reactions.push(Reaction { emoji, count: 1, me: mine }),
+            // Déjà comptée par l'historique, chargé entre-temps.
+            ("MESSAGE_REACTION_ADD", Some(i)) if !(mine && m.reactions[i].me) => {
+                m.reactions[i].count += 1;
+                m.reactions[i].me |= mine;
+            }
+            ("MESSAGE_REACTION_REMOVE", Some(i)) if !mine || m.reactions[i].me => {
+                let r = &mut m.reactions[i];
+                r.count = r.count.saturating_sub(1);
+                r.me &= !mine;
+                if r.count == 0 {
+                    m.reactions.remove(i);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -253,15 +466,34 @@ impl Store {
     }
 
     pub fn can_view(&self, c: &Channel) -> bool {
-        let Some(g) = self.guilds.get(&c.guild) else { return true };
-        let Some(mine) = &g.my_roles else { return true };
+        self.permissions(c) & VIEW_CHANNEL != 0
+    }
+    pub fn can_react(&self, c: &Channel) -> bool {
+        self.permissions(c) & ADD_REACTIONS != 0
+    }
+    /// Hauteur et images par seconde permises par Discord pour un partage d'écran.
+    pub fn share_limit(&self, guild: Id) -> (u32, u32) {
+        let tier = self.guilds.get(&guild).map_or(0, |g| g.tier);
+        match (self.me.premium, tier) {
+            (1 | 2, _) | (_, 2..) => (1080, 60),
+            (_, 1) => (720, 60),
+            _ => (720, 30),
+        }
+    }
+    pub fn can_attach(&self, c: &Channel) -> bool {
+        self.permissions(c) & ATTACH_FILES != 0
+    }
+    /// Tous les droits quand rien ne permet de les calculer.
+    fn permissions(&self, c: &Channel) -> u64 {
+        let Some(g) = self.guilds.get(&c.guild) else { return u64::MAX };
+        let Some(mine) = &g.my_roles else { return u64::MAX };
         if g.owner == self.me.id {
-            return true;
+            return u64::MAX;
         }
         let perm = |r: &Id| g.roles.get(r).map_or(0, |r| r.permissions);
         let mut p = mine.iter().fold(perm(&g.id), |p, r| p | perm(r));
         if p & ADMINISTRATOR != 0 {
-            return true;
+            return u64::MAX;
         }
         let mut apply = |allow: u64, deny: u64| p = (p & !deny) | allow;
         // Ordre imposé par Discord : @everyone, puis rôles cumulés, puis membre.
@@ -277,12 +509,13 @@ impl Store {
         for o in c.overwrites.iter().filter(|o| o.id == self.me.id) {
             apply(o.allow, o.deny);
         }
-        p & VIEW_CHANNEL != 0
+        p
     }
 
     pub fn dms(&self) -> Vec<&Channel> {
         let mut v: Vec<_> = self.channels.values().filter(|c| matches!(c.kind, 1 | 3)).collect();
-        v.sort_by_key(|c| std::cmp::Reverse(c.last_message));
+        // Sans message, c'est la date de création qui compte.
+        v.sort_by_key(|c| std::cmp::Reverse(c.last_message.max(c.id)));
         v
     }
 
@@ -306,8 +539,18 @@ impl Store {
     }
 }
 
+fn parse_emojis(v: &Value) -> Vec<Emoji> {
+    let usable = |e: &&Value| e["animated"].as_bool() != Some(true) && e["available"].as_bool() != Some(false);
+    list(v).iter().filter(usable).map(Emoji::parse).collect()
+}
+
 fn parse_role(v: &Value) -> (Id, Role) {
-    (id(&v["id"]), Role { name: text(&v["name"]), permissions: id(&v["permissions"]) })
+    (id(&v["id"]), Role {
+        name: text(&v["name"]),
+        color: v["color"].as_u64().unwrap_or(0) as u32,
+        position: v["position"].as_i64().unwrap_or(0),
+        permissions: id(&v["permissions"]),
+    })
 }
 
 #[cfg(test)]
@@ -359,6 +602,57 @@ mod tests {
         d["channel_id"] = Value::Null;
         s.handle("VOICE_STATE_UPDATE", &d, &p);
         assert_eq!(s.in_voice(demo::VOICE).len(), before);
+    }
+
+    /// Forme des comptes récents : objets partagés et réglages en protobuf.
+    #[test]
+    fn modern_ready_keeps_folders_names_and_unreads() {
+        let guild = |i: u64| json!({"id": i.to_string(), "properties": {"name": format!("G{i}"), "owner_id": "9"},
+            "roles": [{"id": i.to_string(), "name": "@everyone", "permissions": "1024"},
+                      {"id": "50", "name": "vert", "color": 65280, "position": 3, "permissions": "0"}],
+            "channels": [{"id": format!("{i}0"), "type": 0, "name": "salon", "last_message_id": "900"}]});
+        let (mut s, p) = (Store::default(), Plugins::new(None));
+        s.handle("READY", &json!({
+            "user": {"id": "1", "username": "moi"},
+            "users": [{"id": "2", "username": "ami", "global_name": "Ami"}],
+            "guilds": [guild(7), guild(5), guild(8), guild(6)],
+            "merged_members": [[], [{"user_id": "1", "roles": ["50"], "nick": "Chef"}], [], []],
+            "private_channels": [{"id": "30", "type": 1, "recipient_ids": ["2"], "last_message_id": "10"}],
+            "read_state": {"entries": [{"id": "50", "last_message_id": "899", "mention_count": 2},
+                                       {"id": "70", "last_message_id": "900"}]},
+            "user_settings_proto": crate::proto::tests::sample(5, 6, 7),
+        }), &p);
+        let rail: Vec<_> = s.rail().into_iter().map(|f| (f.guilds, f.name)).collect();
+        assert_eq!(rail, [(vec![8], "".into()), (vec![5, 6], "Jeux".to_owned()), (vec![7], "".into())]);
+        assert_eq!(s.dms()[0].name, "Ami");
+        assert_eq!((s.activity(5), s.activity(7)), ((true, 2), (false, 0)));
+        assert_eq!(s.look(5, &s.me), ("Chef".into(), Some(65280)));
+        assert_eq!(s.status(1), "invisible");
+        s.handle("GUILD_CREATE", &guild(9), &p);
+        assert_eq!(s.rail()[1].guilds, [9]);
+    }
+
+    #[test]
+    fn reactions_follow_events() {
+        let (mut s, p) = (Store::default(), Plugins::new(None));
+        s.me.id = 1;
+        s.add_history(5, &[json!({"id": "9", "content": "a", "author": {"id": "2"},
+            "reactions": [{"emoji": {"id": null, "name": "👍"}, "count": 2, "me": false}]})]);
+        let ev = |user: &str, e: Value| json!({"user_id": user, "channel_id": "5", "message_id": "9", "emoji": e});
+        let (thumb, cat) = (json!({"id": null, "name": "👍"}), json!({"id": "77", "name": "chat"}));
+        let state = |s: &Store| -> Vec<(u64, bool)> { s.messages[&5][&9].reactions.iter().map(|r| (r.count, r.me)).collect() };
+        s.handle("MESSAGE_REACTION_ADD", &ev("1", thumb.clone()), &p);
+        s.handle("MESSAGE_REACTION_ADD", &ev("1", thumb.clone()), &p);
+        s.handle("MESSAGE_REACTION_ADD", &ev("3", cat.clone()), &p);
+        assert_eq!(state(&s), [(3, true), (1, false)]);
+        s.handle("MESSAGE_UPDATE", &json!({"id": "9", "channel_id": "5", "content": "b", "author": {"id": "2"}}), &p);
+        s.handle("MESSAGE_REACTION_REMOVE", &ev("3", cat), &p);
+        assert_eq!(state(&s), [(3, true)], "une modification du message ne doit rien perdre");
+        s.handle("MESSAGE_REACTION_REMOVE", &ev("1", thumb.clone()), &p);
+        s.handle("MESSAGE_REACTION_REMOVE", &ev("1", thumb), &p);
+        assert_eq!(state(&s), [(2, false)]);
+        s.handle("MESSAGE_REACTION_REMOVE_ALL", &ev("0", Value::Null), &p);
+        assert!(state(&s).is_empty());
     }
 
     #[test]

@@ -7,9 +7,9 @@ impl App {
             .exact_width(230.0)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(SIDE).inner_margin(16))
+            .frame(egui::Frame::new().fill(pal().side).inner_margin(16))
             .show(ctx, |ui| {
-                ui.label(RichText::new("Paramètres").size(18.0).family(bold()).color(Color32::WHITE));
+                ui.label(RichText::new("Paramètres").size(18.0).family(bold()).color(pal().strong));
                 ui.add_space(10.0);
                 for (t, name) in
                     [(Tab::Account, "Mon compte"), (Tab::Extensions, "Extensions"), (Tab::Voice, "Voix et vidéo"), (Tab::About, "À propos")]
@@ -27,7 +27,7 @@ impl App {
         if self.profile.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             actions.push(Action::Settings(None));
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(MAIN).inner_margin(28)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal().main).inner_margin(28)).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt(tab as u8).auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_max_width(720.0);
                 match tab {
@@ -46,16 +46,16 @@ impl App {
         ui.horizontal(|ui| {
             avatar(ui, me, 64.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(me.display()).size(18.0).family(bold()).color(Color32::WHITE));
-                ui.label(RichText::new(&me.username).color(MUTED));
-                badges(ui, &self.plugins, me, me.id, 20.0);
+                ui.label(RichText::new(me.display()).size(18.0).family(bold()).color(pal().strong));
+                ui.label(RichText::new(&me.username).color(pal().muted));
+                badges(ui, self.plugins.badges(me, me.id), 20.0);
             });
         });
         ui.add_space(20.0);
         if ui.button(RichText::new("Se déconnecter").color(RED)).clicked() {
             actions.push(Action::Logout);
         }
-        ui.label(RichText::new("Efface la session enregistrée sur ce PC.").color(MUTED));
+        ui.label(RichText::new("Efface la session enregistrée sur ce PC.").color(pal().muted));
     }
 
     fn extensions(&mut self, ui: &mut Ui) {
@@ -74,15 +74,15 @@ impl App {
             if !name.to_lowercase().contains(&query) && !desc.to_lowercase().contains(&query) {
                 continue;
             }
-            egui::Frame::new().fill(SIDE).corner_radius(8).inner_margin(14).show(ui, |ui| {
+            egui::Frame::new().fill(pal().card).stroke((1.0, pal().line)).corner_radius(8).inner_margin(14).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(name).size(16.0).family(bold()).color(Color32::WHITE));
+                    ui.label(RichText::new(name).size(16.0).family(bold()).color(pal().strong));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         changed |= switch(ui, &mut e.enabled, name);
                     });
                 });
-                ui.label(RichText::new(desc).color(MUTED));
+                ui.label(RichText::new(desc).color(pal().muted));
                 if e.enabled && e.plugin.has_settings() {
                     ui.add_space(4.0);
                     egui::CollapsingHeader::new("Réglages").id_salt(name).default_open(name == "FakeBadges").show(
@@ -106,7 +106,7 @@ fn about(ui: &mut Ui) {
 }
 
 pub(super) fn title(ui: &mut Ui, s: &str) {
-    ui.label(RichText::new(s).size(24.0).family(bold()).color(Color32::WHITE));
+    ui.label(RichText::new(s).size(24.0).family(bold()).color(pal().strong));
     ui.add_space(14.0);
 }
 

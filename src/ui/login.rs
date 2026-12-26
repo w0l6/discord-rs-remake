@@ -43,10 +43,10 @@ impl Login {
 impl App {
     pub fn login_screen(&mut self, ctx: &egui::Context) {
         let (mut retry, mut manual, mut cancel, mut submit) = (false, None, false, None);
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(SIDE)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal().main)).show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() - 700.0).max(20.0) / 2.0);
-                ui.label(RichText::new("FaultCord").size(34.0).family(bold()).color(Color32::WHITE));
+                ui.label(RichText::new("FaultCord").size(34.0).family(bold()).color(pal().strong));
                 ui.add_space(14.0);
                 if self.connecting {
                     ui.spinner();
@@ -77,7 +77,7 @@ impl App {
                     submit = l.form(ui);
                     ui.add_space(10.0);
                     ui.collapsing("Se connecter avec un token", |ui| {
-                    ui.label(RichText::new("Il donne un accès complet à ton compte : ne le partage jamais.").color(MUTED));
+                    ui.label(RichText::new("Il donne un accès complet à ton compte : ne le partage jamais.").color(pal().muted));
                     ui.add(egui::TextEdit::singleline(&mut l.token).password(true).desired_width(300.0));
                     if ui.add_enabled(!l.token.trim().is_empty(), egui::Button::new("Se connecter")).clicked() {
                         manual = Some(std::mem::take(&mut l.token).trim().to_owned());
@@ -88,7 +88,7 @@ impl App {
                 ui.label(
                     RichText::new("Client non officiel, contraire aux conditions de Discord : ton compte peut être suspendu.")
                         .small()
-                        .color(MUTED),
+                        .color(pal().muted),
                 );
             });
         });
@@ -114,7 +114,7 @@ impl App {
 impl Login {
     /// E-mail et mot de passe, puis code de double authentification.
     fn form(&mut self, ui: &mut Ui) -> Option<Cmd> {
-        ui.label(RichText::new("ou avec ton e-mail").color(MUTED));
+        ui.label(RichText::new("ou avec ton e-mail").color(pal().muted));
         let field = |ui: &mut Ui, text: &mut String, hint: &str, secret: bool| {
             ui.add(
                 egui::TextEdit::singleline(text)

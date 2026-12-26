@@ -140,11 +140,13 @@ impl Plugins {
     pub fn block_typing(&self) -> bool {
         self.active().any(|p| p.block_typing())
     }
-    /// Vrais badges du profil, puis ceux ajoutés par les extensions.
+    /// Badges connus sans charger le profil, puis ceux des extensions.
     pub fn badges(&self, user: &User, me: Id) -> Vec<Badge> {
-        let mut all = real_badges(user.flags);
+        self.with_extra(real_badges(user.flags), user, me)
+    }
+    pub fn with_extra(&self, mut all: Vec<Badge>, user: &User, me: Id) -> Vec<Badge> {
         for b in self.active().flat_map(|p| p.badges(user.id, me)) {
-            if !all.contains(&b) {
+            if !all.iter().any(|a| a.icon == b.icon) {
                 all.push(b);
             }
         }

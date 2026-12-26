@@ -10,7 +10,6 @@ use crate::{
 };
 use std::sync::atomic::Ordering::Relaxed;
 
-const GREEN: Color32 = Color32::from_rgb(35, 165, 90);
 
 #[derive(Default)]
 pub struct CallUi {
@@ -69,13 +68,10 @@ impl App {
 
     pub(super) fn mic_buttons(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         for (icon, flag, tip, action) in [
-            ("🎧", &self.hub.deafened, "Couper le son", Action::Deafen),
-            ("🎤", &self.hub.muted, "Couper le micro", Action::Mute),
+            (ic::MIC, &self.hub.muted, "Couper le micro", Action::Mute),
+            (ic::HEADPHONES, &self.hub.deafened, "Couper le son", Action::Deafen),
         ] {
-            let off = flag.load(Relaxed);
-            let text = RichText::new(icon).color(if off { RED } else { TEXT });
-            let text = if off { text.strikethrough() } else { text };
-            if ui.button(text).on_hover_text(tip).clicked() {
+            if icon_button(ui, icon, pal().text, flag.load(Relaxed), tip).clicked() {
                 actions.push(action);
             }
         }
@@ -86,27 +82,27 @@ impl App {
         let Some(c) = &self.call else { return };
         let name = self.store.channels.get(&c.channel).map_or("Appel", |c| &c.name);
         let (state, color) = match (c.connected, c.private) {
-            (false, _) => ("Connexion…", Color32::from_rgb(240, 178, 50)),
-            (true, true) => ("Connecté, chiffré 🔒", GREEN),
+            (false, _) => ("Connexion…", YELLOW),
+            (true, true) => ("Connecté, chiffré", GREEN),
             (true, false) => ("Connecté", GREEN),
         };
         ui.label(RichText::new(state).family(bold()).color(color));
-        let link = egui::Label::new(RichText::new(name).size(13.0).color(MUTED)).truncate().sense(egui::Sense::click());
+        let link = egui::Label::new(RichText::new(name).size(13.0).color(pal().muted)).truncate().sense(egui::Sense::click());
         if ui.add(link).clicked() {
             actions.push(Action::Guild(c.guild));
             actions.push(Action::Open(c.channel));
         }
         ui.horizontal(|ui| {
-            let on = |b: bool| if b { GREEN } else { TEXT };
-            if ui.button(RichText::new("📷").color(on(c.camera))).on_hover_text("Caméra").clicked() {
+            let on = |b: bool| if b { GREEN } else { pal().text };
+            if icon_button(ui, ic::CAMERA, on(c.camera), false, "Caméra").clicked() {
                 let camera = Source::Camera(self.hub.config.lock().unwrap().camera);
                 actions.push(Action::Voice(VoiceCmd::Camera((!c.camera).then_some(camera))));
             }
-            let tip = if c.sharing { "Arrêter le partage" } else { "Partager mon écran" };
-            if ui.button(RichText::new("🖥").color(on(c.sharing))).on_hover_text(tip).clicked() {
-                actions.push(if c.sharing { Action::Voice(VoiceCmd::Share(None)) } else { Action::PickShare });
+            let tip = if c.sharing { "Réglages du partage" } else { "Partager mon écran" };
+            if icon_button(ui, ic::SCREEN, on(c.sharing), false, tip).clicked() {
+                actions.push(Action::PickShare);
             }
-            if ui.button(RichText::new("Raccrocher").color(RED)).clicked() {
+            if icon_button(ui, ic::HANG_UP, RED, false, "Raccrocher").clicked() {
                 actions.push(Action::Voice(VoiceCmd::Leave));
             }
         });
@@ -115,22 +111,33 @@ impl App {
 
     pub(super) fn voice_members(&self, ui: &mut Ui, channel: Id, actions: &mut Vec<Action>) {
         for (u, v) in self.store.in_voice(channel) {
-            ui.horizontal(|ui| {
-                ui.add_space(26.0);
-                let r = avatar(ui, &u, 22.0);
-                if self.hub.is_talking(u.id) {
-                    ui.painter().circle_stroke(r.rect.center(), 12.0, egui::Stroke::new(2.0, GREEN));
-                }
-                if r.clicked() {
-                    actions.push(Action::Profile(u.clone()));
-                }
-                let marks = marks(v);
-                let name = RichText::new(format!("{}  {marks}", u.display())).size(13.5).color(MUTED);
-                ui.add(egui::Label::new(name).truncate());
-                if v.stream {
-                    ui.label(RichText::new(" LIVE ").size(10.0).color(Color32::WHITE).background_color(RED));
-                }
-            });
+            // Toute la ligne ouvre le profil : photo, pseudo, icônes et LIVE.
+            let (rect, r) = row(ui, 32.0, false, u.display());
+            let face = egui::Rect::from_center_size(rect.left_center() + egui::vec2(44.0, 0.0), egui::vec2(24.0, 24.0));
+            paint_avatar(ui, face, &u);
+            let talking = self.hub.is_talking(u.id);
+            if talking {
+                ui.painter().circle_stroke(face.center(), 13.0, egui::Stroke::new(2.0, GREEN));
+            }
+            let (mut right, y) = (rect.right() - 8.0, rect.center().y);
+            if v.stream {
+                let tag = egui::Rect::from_min_size(egui::pos2(right - 34.0, y - 8.0), egui::vec2(34.0, 16.0));
+                ui.painter().rect_filled(tag, 8.0, RED);
+                let font = egui::FontId::new(10.5, bold());
+                ui.painter().text(tag.center(), egui::Align2::CENTER_CENTER, "LIVE", font, Color32::WHITE);
+                right -= 40.0;
+            }
+            for m in marks(v) {
+                paint_icon(ui.painter(), egui::pos2(right - 8.0, y), m, 13.0, pal().muted);
+                right -= 20.0;
+            }
+            let (name, _) = self.store.look(v.guild, &u);
+            let color = if talking || r.hovered() { pal().strong } else { pal().muted };
+            let x = rect.left() + 64.0;
+            put_line(ui.painter(), x, y, line(ui, &name, 14.0, false, color, right - x - 4.0));
+            if r.clicked() {
+                actions.push(Action::Profile(u));
+            }
         }
     }
 
@@ -141,7 +148,7 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.4);
                 let text = if view.is_some() { "Connexion à l'appel…" } else { "Tu n'es pas dans ce salon vocal." };
-                ui.label(RichText::new(text).size(17.0).color(MUTED));
+                ui.label(RichText::new(text).size(17.0).color(pal().muted));
                 if view.is_none() && ui.button("Rejoindre").clicked() {
                     actions.push(Action::Open(c.id));
                 }
@@ -185,7 +192,7 @@ impl App {
         let r = ui.interact(rect, ui.id().with(t.key), egui::Sense::click());
         let texture = self.call_ui.texture(ui.ctx(), &self.hub, t.key);
         let p = ui.painter().clone();
-        p.rect_filled(rect, 8.0, DARK);
+        p.rect_filled(rect, 8.0, if pal().light { pal().select } else { pal().field });
         let mine = t.user.id == self.store.me.id;
         if let Some(tex) = texture {
             let s = tex.size_vec2();
@@ -205,7 +212,7 @@ impl App {
                 egui::Align2::CENTER_CENTER,
                 "Chargement du partage…",
                 egui::FontId::proportional(15.0),
-                MUTED,
+                pal().muted,
             );
         } else {
             let d = (rect.height() * 0.45).clamp(24.0, 96.0);
@@ -216,14 +223,15 @@ impl App {
         }
         let what = if t.key.stream { "Écran de " } else { "" };
         let marks = self.store.voice.get(&t.user.id).filter(|_| !t.key.stream).map(marks).unwrap_or_default();
-        let label = p.layout_no_wrap(
-            format!("{what}{}  {marks}", t.user.display()).trim_end().to_owned(),
-            egui::FontId::proportional(13.0),
-            Color32::WHITE,
-        );
+        let label = line(ui, &format!("{what}{}", t.user.display()), 13.0, false, Color32::WHITE, rect.width() - 60.0);
         let at = rect.left_bottom() + egui::vec2(10.0, -label.size().y - 8.0);
-        let back = egui::Rect::from_min_size(at, label.size()).expand2(egui::vec2(6.0, 3.0));
+        let size = label.size() + egui::vec2(marks.len() as f32 * 18.0, 0.0);
+        let back = egui::Rect::from_min_size(at, size).expand2(egui::vec2(6.0, 3.0));
         p.rect_filled(back, 4.0, Color32::from_black_alpha(170));
+        for (i, m) in marks.iter().enumerate() {
+            let x = at.x + label.size().x + 12.0 + i as f32 * 18.0;
+            paint_icon(&p, egui::pos2(x, back.center().y), m, 12.0, Color32::WHITE);
+        }
         p.galley(at, label, Color32::WHITE);
         if !t.key.stream && self.hub.is_talking(t.user.id) {
             p.rect_stroke(rect, 8.0, egui::Stroke::new(3.0, GREEN), egui::StrokeKind::Inside);
@@ -274,7 +282,7 @@ impl App {
                 .show(ctx, |ui| {
                     ui.label(RichText::new(format!("{who} t'appelle")).size(17.0).family(bold()));
                     ui.horizontal(|ui| {
-                        if ui.button(RichText::new("📞 Répondre").color(GREEN)).clicked() {
+                        if ui.button(RichText::new("Répondre").color(GREEN)).clicked() {
                             actions.push(Action::Guild(0));
                             actions.push(Action::Open(c));
                             actions.push(Action::Call(c));
@@ -285,28 +293,78 @@ impl App {
                     });
                 });
         }
-        let Some(targets) = &self.call_ui.picker else { return };
-        let mut chosen = None;
-        let modal = egui::Modal::new("partage".into()).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.label(RichText::new("Partager mon écran").size(18.0).family(bold()).color(Color32::WHITE));
-            ui.label(RichText::new("L'image est partagée, pas encore le son du PC.").color(MUTED));
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                for (name, source) in targets {
-                    let b = egui::Button::new(name).truncate().right_text("");
-                    if ui.add_sized([ui.available_width(), 30.0], b).clicked() {
-                        chosen = Some(source.clone());
-                    }
+        if self.call_ui.picker.is_none() {
+            return;
+        }
+        let sharing = self.call.as_ref().is_some_and(|c| c.sharing);
+        let (mut chosen, mut stop, mut changed) = (None, false, false);
+        let modal = egui::Modal::new("partage".into())
+            .frame(egui::Frame::new().fill(pal().card).stroke((1.0, pal().line)).corner_radius(12).inner_margin(20))
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(RichText::new("Partage d'écran").size(20.0).family(bold()).color(pal().strong));
+                ui.add_space(4.0);
+                changed = self.share_options(ui);
+                if sharing {
+                    ui.add_space(12.0);
+                    let b = egui::Button::new(RichText::new("Arrêter le partage").color(Color32::WHITE)).fill(RED);
+                    stop = ui.add_sized([ui.available_width(), 36.0], b).clicked();
                 }
+                heading(ui, if sharing { "Partager autre chose" } else { "Que veux-tu partager ?" });
+                egui::ScrollArea::vertical().max_height(260.0).min_scrolled_height(260.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (name, source) in self.call_ui.picker.iter().flatten() {
+                        let b = egui::Button::new(name).truncate().right_text("");
+                        if ui.add_sized([ui.available_width() - 10.0, 34.0], b).clicked() {
+                            chosen = Some(source.clone());
+                        }
+                    }
+                });
+                ui.label(RichText::new("L'image est partagée, pas encore le son du PC.").small().color(pal().muted));
             });
-        });
-        if modal.should_close() || chosen.is_some() {
+        if modal.should_close() || chosen.is_some() || stop {
             self.call_ui.picker = None;
         }
-        if chosen.is_some() {
+        if chosen.is_some() || stop {
             actions.push(Action::Voice(VoiceCmd::Share(chosen)));
+        } else if changed && sharing {
+            actions.push(Action::Voice(VoiceCmd::ShareQuality));
         }
+    }
+
+    /// Résolution, fluidité et curseur. Renvoie `true` si un réglage a changé.
+    fn share_options(&mut self, ui: &mut Ui) -> bool {
+        let guild = self.call.as_ref().map_or(0, |c| c.guild);
+        let limit = self.store.share_limit(guild);
+        let before = self.hub.config.lock().unwrap().share;
+        let mut q = before.capped(limit);
+        let locked = "Demande Nitro, ou un serveur assez boosté";
+        heading(ui, "Qualité");
+        ui.horizontal(|ui| {
+            for h in [480, 720, 1080] {
+                let b = egui::Button::new(format!("{h}p")).selected(q.height == h).min_size(egui::vec2(84.0, 32.0));
+                if ui.add_enabled(h <= limit.0, b).on_disabled_hover_text(locked).clicked() {
+                    q.height = h;
+                }
+            }
+        });
+        heading(ui, "Images par seconde");
+        ui.horizontal(|ui| {
+            for (f, what) in [(15, "Texte, présentation"), (30, "Usage courant"), (60, "Jeux, vidéos ; demande plus au processeur")] {
+                let b = egui::Button::new(f.to_string()).selected(q.fps == f).min_size(egui::vec2(84.0, 32.0));
+                if ui.add_enabled(f <= limit.1, b).on_hover_text(what).on_disabled_hover_text(locked).clicked() {
+                    q.fps = f;
+                }
+            }
+        });
+        ui.add_space(10.0);
+        ui.checkbox(&mut q.cursor, "Montrer le curseur de la souris");
+        if q == before {
+            return false;
+        }
+        self.hub.config.lock().unwrap().share = q;
+        self.save_voice();
+        true
     }
 
     pub(super) fn voice_settings(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -337,16 +395,16 @@ impl App {
         let mut changed = restart;
 
         ui.label(RichText::new("Sensibilité du micro").family(bold()));
-        ui.label(RichText::new("Le micro s'ouvre au-dessus de ce niveau.").color(MUTED));
+        ui.label(RichText::new("Le micro s'ouvre au-dessus de ce niveau.").color(pal().muted));
         ui.spacing_mut().slider_width = 360.0;
         let r = ui.add(egui::Slider::new(&mut cfg.gate, -90.0..=0.0).suffix(" dB").fixed_decimals(0));
         changed |= r.drag_stopped() || (r.changed() && !r.dragged());
         if self.call.is_some() {
             let level = self.hub.mic_level();
-            let color = if level > cfg.gate { GREEN } else { MUTED };
+            let color = if level > cfg.gate { GREEN } else { pal().muted };
             ui.add(egui::ProgressBar::new((level + 90.0) / 90.0).desired_width(360.0).fill(color));
         } else {
-            ui.label(RichText::new("Le niveau s'affiche ici pendant un appel.").small().color(MUTED));
+            ui.label(RichText::new("Le niveau s'affiche ici pendant un appel.").small().color(pal().muted));
         }
         ui.add_space(12.0);
 
@@ -365,6 +423,11 @@ impl App {
         if changed {
             self.save_voice();
         }
+        ui.add_space(16.0);
+        ui.label(RichText::new("Partage d'écran").size(18.0).family(bold()).color(pal().strong));
+        if self.share_options(ui) {
+            actions.push(Action::Voice(VoiceCmd::ShareQuality));
+        }
         if restart {
             actions.push(Action::Voice(VoiceCmd::RestartAudio));
         }
@@ -380,7 +443,7 @@ impl App {
             connected: true,
             private: true,
             camera: false,
-            sharing: false,
+            sharing: std::env::var("FAULTCORD_VIEW").as_deref() == Ok("partage"),
             watching: vec![],
         });
         let (w, h) = (640, 360);
@@ -389,15 +452,16 @@ impl App {
     }
 }
 
-fn marks(v: &VoiceState) -> String {
-    let mut s = String::new();
+/// Icônes d'état : casque ou micro coupé, caméra allumée.
+fn marks(v: &VoiceState) -> Vec<&'static str> {
+    let mut all = vec![];
     if v.deaf {
-        s += "🔇";
+        all.push("\u{E74F}");
     } else if v.mute {
-        s += "🔈";
+        all.push("\u{EC54}");
     }
     if v.video {
-        s += "📷";
+        all.push(ic::CAMERA);
     }
-    s
+    all
 }

@@ -1,7 +1,9 @@
 //! Réseau : tourne sur son propre thread et dialogue avec l'interface par canaux.
 use crate::{
+    journal::log,
     model::*,
     plugins::Outgoing,
+    upload::{upload, Upload},
     voice::{self, CallView, Hub, VoiceCmd},
 };
 use base64::{engine::general_purpose as b64, Engine};
@@ -10,7 +12,11 @@ use futures_util::{SinkExt, StreamExt};
 use rsa::{pkcs8::EncodePublicKey, sha2::Sha256, Oaep, RsaPrivateKey};
 use serde_json::{json, Value};
 use std::{
-    sync::{mpsc, Arc},
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc, Arc,
+    },
     time::Duration,
 };
 use tokio::{
@@ -35,10 +41,21 @@ pub enum Cmd {
     Connect(String),
     Logout,
     Subscribe(Id),
+    /// Suit des tranches de la liste des membres : (serveur, salon, tranches).
+    WatchMembers((Id, Id, Vec<(usize, usize)>)),
+    Profile { user: Id, guild: Id },
+    /// Pseudos et rôles des auteurs affichés.
+    Members { guild: Id, users: Vec<Id> },
+    /// Récupère un éventuel appel privé déjà en cours.
+    CallState(Id),
     History { channel: Id, before: Option<Id> },
-    Send { guild: Id, channel: Id, msg: Outgoing },
+    /// `job` suit l'envoi des fichiers ; ignoré s'il n'y en a pas.
+    Send { guild: Id, channel: Id, msg: Outgoing, files: Vec<Upload>, job: u64 },
+    CancelUpload(u64),
     Edit { channel: Id, message: Id, content: String },
     Delete { channel: Id, message: Id },
+    /// Ajoute (`on`) ou retire notre réaction.
+    React { channel: Id, message: Id, emoji: Emoji, on: bool },
     Ack { channel: Id, message: Id },
     Typing(Id),
     /// Faire sonner un appel privé, ou refuser le sien.
@@ -59,8 +76,12 @@ pub enum Ev {
     Dispatch(String, Value),
     Status(String),
     AuthFailed,
+    Profile { user: Id, data: Result<Value, String> },
     History { channel: Id, before: Option<Id>, msgs: Vec<Value> },
     HistoryFailed { channel: Id, error: String },
+    /// Octets déjà envoyés.
+    Uploaded { job: u64, done: u64 },
+    UploadEnd { job: u64, result: Result<(), String> },
     SendFailed { channel: Id, content: String, error: String },
     Error(String),
 }
@@ -98,11 +119,12 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out, hub: Arc<Hub>) {
         .build()
         .expect("client HTTP");
     let mut token = String::new();
+    let mut jobs: HashMap<u64, JoinHandle<()>> = HashMap::new();
     let mut qr: Option<JoinHandle<()>> = None;
     let mut gateway: Option<(JoinHandle<()>, UnboundedSender<Value>)> = None;
 
     while let Some(cmd) = rx.recv().await {
-        let rest = Rest { http: http.clone(), token: token.clone() };
+        let rest = Rest { http: http.clone(), token: token.clone(), api: API.into() };
         let o = out.clone();
         match cmd {
             Cmd::StartQr => {
@@ -171,9 +193,39 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out, hub: Arc<Hub>) {
             Cmd::Subscribe(guild) => {
                 // Sans cet abonnement, les gros serveurs n'envoient pas leurs messages.
                 if let Some((_, tx)) = &gateway {
-                    let _ = tx.send(json!({"op": 14, "d": {"guild_id": guild.to_string(),
-                        "typing": true, "activities": false, "threads": false}}));
+                    let sub = json!({"typing": true, "activities": true, "threads": true});
+                    let _ = tx.send(json!({"op": 37, "d": {"subscriptions": {guild.to_string(): sub}}}));
                 }
+            }
+            Cmd::WatchMembers((guild, channel, ranges)) => {
+                if let Some((_, tx)) = &gateway {
+                    let sub = json!({"typing": true, "activities": true, "threads": true,
+                        "channels": {channel.to_string(): ranges}});
+                    let _ = tx.send(json!({"op": 37, "d": {"subscriptions": {guild.to_string(): sub}}}));
+                }
+            }
+            Cmd::Members { guild, users } => {
+                if let Some((_, tx)) = &gateway {
+                    let users: Vec<String> = users.iter().map(Id::to_string).collect();
+                    let _ = tx.send(json!({"op": 8, "d": {"guild_id": [guild.to_string()], "user_ids": users,
+                        "presences": true}}));
+                }
+            }
+            Cmd::CallState(channel) => {
+                if let Some((_, tx)) = &gateway {
+                    let _ = tx.send(json!({"op": 13, "d": {"channel_id": channel.to_string()}}));
+                }
+            }
+            Cmd::Profile { user, guild } => {
+                tokio::spawn(async move {
+                    let mut path = format!(
+                        "/users/{user}/profile?type=popout&with_mutual_guilds=true&with_mutual_friends_count=true"
+                    );
+                    if guild != 0 {
+                        path += &format!("&guild_id={guild}");
+                    }
+                    o.send(Ev::Profile { user, data: rest.call("GET", &path, None).await });
+                });
             }
             Cmd::History { channel, before } => {
                 tokio::spawn(async move {
@@ -187,8 +239,35 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out, hub: Arc<Hub>) {
                     }
                 });
             }
-            Cmd::Send { guild, channel, msg } => {
+            Cmd::React { channel, message, emoji, on } => {
                 tokio::spawn(async move {
+                    let method = if on { "PUT" } else { "DELETE" };
+                    let path = format!("/channels/{channel}/messages/{message}/reactions/{}/@me", emoji.path());
+                    if let Err(e) = rest.call(method, &path, None).await {
+                        o.send(Ev::Error(format!("Réaction refusée : {e}")));
+                    }
+                });
+            }
+            Cmd::CancelUpload(job) => {
+                if let Some(t) = jobs.remove(&job) {
+                    t.abort();
+                }
+            }
+            Cmd::Send { guild, channel, msg, files, job } => {
+                let task = tokio::spawn(async move {
+                    let attachments = if files.is_empty() {
+                        None
+                    } else {
+                        let (done, report) = (Arc::new(AtomicU64::new(0)), o.clone());
+                        let sent = move |n| {
+                            let done = done.fetch_add(n, Relaxed) + n;
+                            report.send(Ev::Uploaded { job, done });
+                        };
+                        match upload(&rest, channel, &files, sent).await {
+                            Ok(a) => Some(a),
+                            Err(e) => return o.send(Ev::UploadEnd { job, result: Err(e) }),
+                        }
+                    };
                     let nonce = (chrono::Utc::now().timestamp_millis() - 1_420_070_400_000) << 22;
                     let mut body = json!({"content": msg.content, "nonce": nonce.to_string(), "tts": false});
                     if let Some(r) = msg.reply_to {
@@ -200,12 +279,21 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out, hub: Arc<Hub>) {
                         body["allowed_mentions"] =
                             json!({"parse": ["users", "roles", "everyone"], "replied_user": msg.ping_reply});
                     }
-                    if let Err(error) =
-                        rest.call("POST", &format!("/channels/{channel}/messages"), Some(body)).await
-                    {
+                    let with_files = attachments.is_some();
+                    if let Some(a) = attachments {
+                        body["attachments"] = a;
+                    }
+                    let result = rest.call("POST", &format!("/channels/{channel}/messages"), Some(body)).await;
+                    if with_files {
+                        o.send(Ev::UploadEnd { job, result: result.map(drop) });
+                    } else if let Err(error) = result {
                         o.send(Ev::SendFailed { channel, content: msg.content, error });
                     }
                 });
+                jobs.retain(|_, t| !t.is_finished());
+                if job != 0 {
+                    jobs.insert(job, task);
+                }
             }
             Cmd::Edit { channel, message, content } => rest.fire(
                 o,
@@ -232,9 +320,10 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out, hub: Arc<Hub>) {
     }
 }
 
-struct Rest {
-    http: reqwest::Client,
-    token: String,
+pub struct Rest {
+    pub http: reqwest::Client,
+    pub token: String,
+    pub api: String,
 }
 impl Rest {
     fn fire(self, out: Out, method: &'static str, path: String, body: Option<Value>) {
@@ -245,21 +334,33 @@ impl Rest {
         });
     }
 
-    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+    pub async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+        let r = self.request(method, path, body).await;
+        if let Err(e) = &r {
+            log(&format!("REST {method} {path} : {e}"));
+        }
+        r
+    }
+    async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
         for _ in 0..3 {
             let mut req =
-                self.http.request(method.parse().expect("méthode HTTP"), format!("{API}{path}"));
+                self.http.request(method.parse().expect("méthode HTTP"), format!("{}{path}", self.api));
             if !self.token.is_empty() {
                 req = req.header("Authorization", &self.token);
             }
             req = match &body {
                 Some(b) => req.json(b),
-                None if method == "POST" => req.header("Content-Length", "0"),
+                None if matches!(method, "POST" | "PUT") => req.header("Content-Length", "0"),
                 None => req,
             };
             let res = req.send().await.map_err(|e| format!("Réseau : {}", e.without_url()))?;
             let status = res.status();
-            let v: Value = res.json().await.unwrap_or_default();
+            let raw = res.bytes().await.map_err(|e| format!("Réponse coupée : {}", e.without_url()))?;
+            let v: Value = match serde_json::from_slice(&raw) {
+                Ok(v) => v,
+                Err(_) if raw.is_empty() || !status.is_success() => Value::Null,
+                Err(e) => return Err(format!("Réponse illisible : {e}")),
+            };
             if status.as_u16() == 429 {
                 let wait = v["retry_after"].as_f64().unwrap_or(2.0).clamp(0.1, 60.0);
                 sleep(Duration::from_secs_f64(wait)).await;
@@ -384,6 +485,25 @@ async fn gateway_loop(
     }
 }
 
+/// Ce que contient READY, en nombres seulement.
+fn shape(d: &Value) -> String {
+    let guilds = list(&d["guilds"]);
+    let count = |f: &dyn Fn(&&Value) -> bool| guilds.iter().filter(f).count();
+    format!(
+        "READY : {} serveurs ({} indisponibles, {} avec salons, {} avec membres), {} conversations, {} utilisateurs, \
+         {} listes de membres, réglages proto {}, anciens réglages {}",
+        guilds.len(),
+        count(&|g| g["unavailable"].as_bool() == Some(true)),
+        count(&|g| !list(&g["channels"]).is_empty()),
+        count(&|g| !list(&g["members"]).is_empty()),
+        list(&d["private_channels"]).len(),
+        list(&d["users"]).len(),
+        list(&d["merged_members"]).len(),
+        d["user_settings_proto"].as_str().map_or(0, str::len),
+        d["user_settings"].is_object(),
+    )
+}
+
 async fn gateway_once(
     token: &str,
     s: &mut Session,
@@ -425,7 +545,9 @@ async fn gateway_once(
                 Err(_) => continue,
             },
             Some(Ok(Ws::Close(frame))) => {
-                match frame.map(|f| u16::from(f.code)) {
+                let code = frame.map(|f| u16::from(f.code));
+                log(&format!("gateway fermée par Discord, code {code:?}"));
+                match code {
                     Some(4004) => return End::AuthFailed,
                     Some(4007 | 4009) => *s = Session::default(),
                     _ => {}
@@ -433,7 +555,11 @@ async fn gateway_once(
                 return End::Retry;
             }
             Some(Ok(_)) => continue,
-            Some(Err(_)) | None => return End::Retry,
+            Some(Err(e)) => {
+                log(&format!("gateway : {e}"));
+                return End::Retry;
+            }
+            None => return End::Retry,
         };
         if let Some(n) = v["s"].as_u64() {
             s.seq = Some(n);
@@ -467,6 +593,7 @@ async fn gateway_once(
             Some(0) => {
                 let t = text(&v["t"]);
                 if t == "READY" {
+                    log(&shape(&v["d"]));
                     s.id = text(&v["d"]["session_id"]);
                     s.url = text(&v["d"]["resume_gateway_url"]);
                     if s.url.is_empty() {

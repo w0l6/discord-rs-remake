@@ -218,9 +218,9 @@ async fn exchange(role: Role, viewer: Role, drop_every: usize) {
     wait_private(&mut b).await;
 
     let mut opus = audio::Encoder::new().unwrap();
-    let mut h264 = video::encoder(2_000_000).unwrap();
+    let mut h264 = video::encoder(2_000_000, 30).unwrap();
     let yuv = video::to_i420(&video::tests::picture(640, 360), 640, 360);
-    a.ctl.send(Ctl::VideoOn { w: 640, h: 360, bitrate: 2_000_000 }).ok().unwrap();
+    a.ctl.send(Ctl::VideoOn { w: 640, h: 360, bitrate: 2_000_000, fps: 30 }).ok().unwrap();
     let key = Key { stream: role != Role::Call, user: 11 };
     let (mut heard, mut shown) = (false, 0);
     for n in 0..150 {
@@ -289,9 +289,9 @@ async fn manager_joins_watches_and_leaves() {
     sleep(Duration::from_millis(200)).await;
     let mut streamer = client(&url, 22, Role::Share);
     wait_private(&mut streamer).await;
-    let mut h264 = video::encoder(2_000_000).unwrap();
+    let mut h264 = video::encoder(2_000_000, 30).unwrap();
     let yuv = video::to_i420(&video::tests::picture(640, 360), 640, 360);
-    streamer.ctl.send(Ctl::VideoOn { w: 640, h: 360, bitrate: 2_000_000 }).ok().unwrap();
+    streamer.ctl.send(Ctl::VideoOn { w: 640, h: 360, bitrate: 2_000_000, fps: 30 }).ok().unwrap();
     let k = Key { stream: true, user: 22 };
     for _ in 0..100 {
         h264.force_intra_frame();
@@ -337,23 +337,20 @@ async fn real_screen_and_speakers() {
     drop(cap);
 }
 
-/// Vitesse d'encodage 720p. `cargo test --release speed -- --ignored --nocapture`
+/// Vitesse d'encodage. `cargo test --release speed -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn encoding_speed() {
-    let mut raw = video::tests::picture(1920, 1080);
-    let mut enc = video::encoder(4_000_000).unwrap();
-    let (mut scale, mut code) = (Duration::ZERO, Duration::ZERO);
-    for n in 0..60 {
-        // Une bande qui défile, pour que l'encodeur ait du travail.
-        let row = 1920 * 4 * (n * 16);
-        raw.data[row..row + 1920 * 4 * 16].iter_mut().enumerate().for_each(|(i, b)| *b = (i * 31 % 251) as u8);
-        let t = std::time::Instant::now();
-        let yuv = video::to_i420(&raw, 1280, 720);
-        scale += t.elapsed();
-        let t = std::time::Instant::now();
-        let _ = enc.encode(&yuv).unwrap().to_vec();
-        code += t.elapsed();
+    for (w, h) in [(1280, 720), (1920, 1080)] {
+        let mut raw = video::tests::picture(1920, 1080);
+        let mut enc = video::encoder(6_000_000, 60).unwrap();
+        let start = std::time::Instant::now();
+        for n in 0..60 {
+            // Une bande qui défile, pour que l'encodeur ait du travail.
+            let row = 1920 * 4 * (n * 16);
+            raw.data[row..row + 1920 * 4 * 16].iter_mut().enumerate().for_each(|(i, b)| *b = (i * 31 % 251) as u8);
+            let _ = enc.encode(&video::to_i420(&raw, w, h)).unwrap().to_vec();
+        }
+        println!("{h}p : {:?} par image", start.elapsed() / 60);
     }
-    println!("conversion {:?}, encodage {:?} par image", scale / 60, code / 60);
 }

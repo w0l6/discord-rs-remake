@@ -104,10 +104,14 @@ fn special(s: &str) -> Option<(Seg, usize)> {
 
 /// `name` traduit une mention en texte ; `tint` force la couleur (message supprimé).
 pub fn show(ui: &mut Ui, src: &str, tint: Option<Color32>, name: impl Fn(&Seg) -> String) {
-    let color = tint.unwrap_or(super::TEXT);
+    let color = tint.unwrap_or(super::pal().text);
+    // Un message fait seulement d'emojis les montre en grand, comme Discord.
+    let segs = parse(src);
+    let only = |s: &Seg| matches!(s, Seg::Emoji(..) | Seg::Newline) || matches!(s, Seg::Text(t, _) if t.trim().is_empty());
+    let side = if segs.iter().all(only) { 44.0 } else { 21.0 };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
-        for seg in parse(src) {
+        for seg in segs {
             match &seg {
                 Seg::Text(t, st) => {
                     let mut r = RichText::new(t).color(color);
@@ -123,11 +127,11 @@ pub fn show(ui: &mut Ui, src: &str, tint: Option<Color32>, name: impl Fn(&Seg) -
                     ui.label(r);
                 }
                 Seg::Code(t) => {
-                    ui.label(RichText::new(t).monospace().color(color).background_color(super::DARK));
+                    ui.label(RichText::new(t).monospace().color(color).background_color(super::pal().field));
                 }
                 Seg::Block(t) => {
                     ui.end_row();
-                    egui::Frame::new().fill(super::DARK).corner_radius(4).inner_margin(8).show(ui, |ui| {
+                    egui::Frame::new().fill(super::pal().field).corner_radius(4).inner_margin(8).show(ui, |ui| {
                         ui.label(RichText::new(t).monospace().color(color));
                     });
                     ui.end_row();
@@ -136,14 +140,14 @@ pub fn show(ui: &mut Ui, src: &str, tint: Option<Color32>, name: impl Fn(&Seg) -
                     ui.hyperlink(u);
                 }
                 Seg::Emoji(n, url) => {
-                    ui.add(egui::Image::new(url).fit_to_exact_size(egui::vec2(20.0, 20.0)))
+                    ui.add(egui::Image::new(url).fit_to_exact_size(egui::vec2(side, side)))
                         .on_hover_text(format!(":{n}:"));
                 }
                 Seg::User(_) | Seg::Channel(_) | Seg::Role => {
                     ui.label(
                         RichText::new(name(&seg))
-                            .color(Color32::from_rgb(201, 205, 251))
-                            .background_color(Color32::from_rgb(60, 66, 112)),
+                            .color(if super::pal().light { super::rgb(0x4752c4) } else { super::rgb(0xc9cdfb) })
+                            .background_color(super::ACCENT.gamma_multiply(0.25)),
                     );
                 }
                 Seg::Newline => ui.end_row(),

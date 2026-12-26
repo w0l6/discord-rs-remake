@@ -20,7 +20,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use windows_capture::{
     capture::{Context, GraphicsCaptureApiHandler},
     frame::Frame as WinFrame,
-    graphics_capture_api::InternalCaptureControl,
+    graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
     monitor::Monitor,
     settings::*,
     window::Window,
@@ -35,9 +35,28 @@ pub enum Source {
     Monitor(usize),
     Window(isize),
 }
-impl Source {
-    pub fn bitrate(&self) -> u32 {
-        if matches!(self, Self::Camera(_)) { 2_000_000 } else { 4_000_000 }
+
+/// Réglages d'un partage d'écran.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quality {
+    pub height: u32,
+    pub fps: u32,
+    pub cursor: bool,
+}
+impl Default for Quality {
+    fn default() -> Self {
+        Self { height: 720, fps: FPS, cursor: true }
+    }
+}
+impl Quality {
+    /// Ramène aux limites de Discord pour ce compte et ce serveur.
+    pub fn capped(self, (height, fps): (u32, u32)) -> Self {
+        Self { height: self.height.clamp(480, height), fps: self.fps.clamp(5, fps), ..self }
+    }
+    fn bitrate(&self) -> u32 {
+        // 4 Mbit/s en 720p à 30 images/s ; le reste grandit moins vite que le nombre de pixels.
+        let pixels = (self.height as f64 / 720.0).powi(2) * self.fps as f64 / 30.0;
+        (4e6 * pixels.powf(0.55)) as u32
     }
 }
 
@@ -67,9 +86,10 @@ pub struct Raw {
     pub data: Vec<u8>,
 }
 
-/// Taille de sortie : tient dans 1280×720, dimensions paires.
-pub fn fit(w: usize, h: usize) -> (usize, usize) {
-    let k = (1280.0 / w as f64).min(720.0 / h as f64).min(1.0);
+/// Taille de sortie : tient dans un cadre 16:9 de hauteur `max`, dimensions paires.
+pub fn fit(w: usize, h: usize, max: u32) -> (usize, usize) {
+    let max = max as f64;
+    let k = (max * 16.0 / 9.0 / w as f64).min(max / h as f64).min(1.0);
     let even = |v: usize| (((v as f64 * k).round() as usize) & !1).max(16);
     (even(w), even(h))
 }
@@ -140,13 +160,13 @@ fn to_rgba(yuv: &YUVBuffer) -> Frame {
 }
 
 /// Le mode « contenu d'écran » d'OpenH264 est 7 fois plus lent : trop pour du 30 images/s.
-pub fn encoder(bitrate: u32) -> Result<Encoder, String> {
+pub fn encoder(bitrate: u32, fps: u32) -> Result<Encoder, String> {
     let cfg = EncoderConfig::new()
         .bitrate(BitRate::from_bps(bitrate))
-        .max_frame_rate(FrameRate::from_hz(FPS as f32))
+        .max_frame_rate(FrameRate::from_hz(fps as f32))
         .rate_control_mode(RateControlMode::Bitrate)
         .usage_type(UsageType::CameraVideoRealTime)
-        .intra_frame_period(IntraFramePeriod::from_num_frames(FPS * 5))
+        .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 5))
         .skip_frames(true)
         .complexity(Complexity::Low)
         .num_threads(4);
@@ -175,11 +195,18 @@ pub fn start(
     let slot: Slot = Default::default();
     let (s, st, h, ended) = (slot.clone(), stop.clone(), hub.clone(), out.clone());
     let src = source.clone();
+    let (q, bitrate) = match source {
+        Source::Camera(_) => (Quality::default(), 2_000_000),
+        _ => {
+            let q = hub.config.lock().unwrap().share;
+            (q, q.bitrate())
+        }
+    };
     std::thread::spawn(move || {
         let done = match src {
             Source::Camera(i) => camera(i, &s, &st),
-            Source::Monitor(i) => Monitor::from_index(i).map_err(|e| e.to_string()).and_then(|m| screen(m, s, st.clone())),
-            Source::Window(w) => screen(Window::from_raw_hwnd(w as *mut _), s, st.clone()),
+            Source::Monitor(i) => Monitor::from_index(i).map_err(|e| e.to_string()).and_then(|m| screen(m, s, st.clone(), q)),
+            Source::Window(w) => screen(Window::from_raw_hwnd(w as *mut _), s, st.clone(), q),
         };
         if let Err(e) = done {
             h.warn(format!("Capture vidéo : {e}"));
@@ -192,7 +219,7 @@ pub fn start(
     });
     let st = stop.clone();
     std::thread::spawn(move || {
-        if let Err(e) = encode_loop(&hub, &source, key, &slot, &st, &force_key, out) {
+        if let Err(e) = encode_loop(&hub, (q, bitrate), key, &slot, &st, &force_key, out) {
             hub.warn(format!("Encodage vidéo : {e}"));
         }
     });
@@ -201,15 +228,15 @@ pub fn start(
 
 fn encode_loop(
     hub: &Hub,
-    source: &Source,
+    (q, bitrate): (Quality, u32),
     key: Key,
     slot: &Slot,
     stop: &AtomicBool,
     force_key: &AtomicBool,
     out: UnboundedSender<Ctl>,
 ) -> Result<(), String> {
-    let mut enc = encoder(source.bitrate())?;
-    let period = Duration::from_micros(1_000_000 / FPS as u64);
+    let mut enc = encoder(bitrate, q.fps)?;
+    let period = Duration::from_micros(1_000_000 / q.fps as u64);
     let (mut last, mut size, mut sent, mut count) = (None, (0, 0), Instant::now(), 0u32);
     let mut next = Instant::now();
     while !stop.load(Relaxed) {
@@ -218,10 +245,10 @@ fn encode_loop(
         let raw = slot.lock().unwrap().take();
         let fresh = raw.is_some();
         if let Some(raw) = raw {
-            let (w, h) = fit(raw.w, raw.h);
+            let (w, h) = fit(raw.w, raw.h, q.height);
             if (w, h) != size {
                 size = (w, h);
-                let _ = out.send(Ctl::VideoOn { w, h, bitrate: source.bitrate() });
+                let _ = out.send(Ctl::VideoOn { w, h, bitrate, fps: q.fps });
                 force_key.store(true, Relaxed);
             }
             last = Some(to_i420(&raw, w, h));
@@ -240,7 +267,7 @@ fn encode_loop(
         if !data.is_empty() && out.send(Ctl::Video(data)).is_err() {
             return Ok(());
         }
-        if fresh && count % 3 == 0 && !stop.load(Relaxed) {
+        if fresh && count % (q.fps / 10).max(1) == 0 && !stop.load(Relaxed) {
             hub.show(key, to_rgba(yuv));
         }
         count = count.wrapping_add(1);
@@ -252,21 +279,24 @@ struct Screen {
     slot: Slot,
     stop: Arc<AtomicBool>,
     last: Instant,
+    gap: Duration,
 }
 impl GraphicsCaptureApiHandler for Screen {
-    type Flags = (Slot, Arc<AtomicBool>);
+    type Flags = (Slot, Arc<AtomicBool>, u32);
     type Error = String;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, String> {
-        let (slot, stop) = ctx.flags;
-        Ok(Self { slot, stop, last: Instant::now() - Duration::from_secs(1) })
+        let (slot, stop, fps) = ctx.flags;
+        // Un peu moins qu'une période, pour ne pas sauter une image arrivée en avance.
+        let gap = Duration::from_millis(1000 / fps as u64 * 5 / 6);
+        Ok(Self { slot, stop, gap, last: Instant::now() - Duration::from_secs(1) })
     }
     fn on_frame_arrived(&mut self, f: &mut WinFrame, control: InternalCaptureControl) -> Result<(), String> {
         if self.stop.load(Relaxed) {
             control.stop();
             return Ok(());
         }
-        if self.last.elapsed() < Duration::from_millis(1000 / FPS as u64 - 5) {
+        if self.last.elapsed() < self.gap {
             return Ok(());
         }
         self.last = Instant::now();
@@ -280,19 +310,38 @@ impl GraphicsCaptureApiHandler for Screen {
     }
 }
 
-fn screen<T>(item: T, slot: Slot, stop: Arc<AtomicBool>) -> Result<(), String>
+/// Windows garde le cadre tant que l'application n'a pas demandé cet accès.
+fn borderless_allowed() -> bool {
+    use windows::{
+        Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind},
+        Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus,
+    };
+    let status = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless).and_then(|r| r.get());
+    crate::journal::log(&format!("capture sans bordure : {status:?}"));
+    #[cfg(test)]
+    println!("capture sans bordure : {status:?}");
+    status.is_ok_and(|s| s == AppCapabilityAccessStatus::Allowed)
+}
+
+fn screen<T>(item: T, slot: Slot, stop: Arc<AtomicBool>, q: Quality) -> Result<(), String>
 where
     T: TryIntoCaptureItemWithType + Send + 'static,
 {
+    // Windows entoure sinon l'écran d'un cadre coloré ; Windows 10 ne permet pas toujours de l'ôter.
+    let border = match GraphicsCaptureApi::is_border_settings_supported() {
+        Ok(true) if borderless_allowed() => DrawBorderSettings::WithoutBorder,
+        _ => DrawBorderSettings::Default,
+    };
+    let cursor = if q.cursor { CursorCaptureSettings::WithCursor } else { CursorCaptureSettings::WithoutCursor };
     let control = Screen::start_free_threaded(Settings::new(
         item,
-        CursorCaptureSettings::Default,
-        DrawBorderSettings::Default,
+        cursor,
+        border,
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        (slot, stop.clone()),
+        (slot, stop.clone(), q.fps),
     ))
     .map_err(|e| e.to_string())?;
     // Un écran immobile n'envoie plus d'image : l'arrêt se surveille donc ici.
@@ -410,17 +459,21 @@ pub mod tests {
     #[test]
     fn colors_survive_scaling_and_h264() {
         let raw = picture(1920, 1080);
-        let (w, h) = fit(1920, 1080);
+        let (w, h) = fit(1920, 1080, 720);
         assert_eq!((w, h), (1280, 720));
         let yuv = to_i420(&raw, w, h);
         check(&to_rgba(&yuv));
-        let data = encoder(4_000_000).unwrap().encode(&yuv).unwrap().to_vec();
+        let data = encoder(4_000_000, 30).unwrap().encode(&yuv).unwrap().to_vec();
         assert!(super::super::rtp::has_keyframe(&data));
         let mut dec = Decoder::new().unwrap();
         let img = dec.decode(&data).unwrap().unwrap();
         let mut rgba = vec![0; w * h * 4];
         img.write_rgba8(&mut rgba);
         check(&Frame { w, h, rgba, serial: 0 });
-        assert_eq!(fit(601, 999).0 % 2, 0);
+        assert_eq!(fit(601, 999, 720).0 % 2, 0);
+        assert_eq!((fit(2560, 1440, 1080), fit(800, 600, 1080)), ((1920, 1080), (800, 600)));
+        let q = Quality { height: 1080, fps: 60, cursor: false };
+        assert_eq!(q.capped((720, 30)), Quality { height: 720, fps: 30, cursor: false });
+        assert!(q.bitrate() > Quality::default().bitrate() && q.bitrate() < 12_000_000);
     }
 }

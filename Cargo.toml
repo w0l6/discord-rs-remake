@@ -10,12 +10,12 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
-egui_extras = { version = "0.32", features = ["http", "image", "gif", "webp"] }
+egui_extras = { version = "0.32", features = ["file", "http", "image", "gif", "webp"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-util"] }
 tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
 futures-util = "0.3"
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
 serde_json = "1"
 keyring = { version = "3", features = ["windows-native"] }
 rsa = { version = "0.9", features = ["sha2"] }
@@ -24,11 +24,15 @@ base64 = "0.22"
 qrcode = { version = "0.14", default-features = false }
 chrono = "0.4"
 dirs = "6"
+arboard = "3.7"
+rfd = "0.15"
 davey = "0.2"
 unsafe-libopus = "0.2"
 openh264 = "0.9"
 cpal = "0.16"
 windows-capture = "1.5"
+# Même version que windows-capture.
+windows = { version = "0.61.3", features = ["Graphics_Capture", "Security_Authorization_AppCapabilityAccess", "Foundation"] }
 nokhwa = { version = "0.10", default-features = false, features = ["input-msmf"] }
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"

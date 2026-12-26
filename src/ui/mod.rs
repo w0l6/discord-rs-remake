@@ -1,16 +1,22 @@
 mod call;
 mod chat;
+mod files;
 mod login;
 mod markdown;
+mod members;
+mod profile;
+mod reactions;
 mod settings;
 mod sidebar;
+mod widgets;
 
 use crate::{
     demo,
     model::*,
     net::{self, Cmd, Ev},
-    plugins::{Outgoing, Plugins},
+    plugins::{Badge, Outgoing, Plugins},
     store::Store,
+    upload::Upload,
     voice::{self, CallView, Hub, VoiceCmd},
 };
 use eframe::egui::{self, Color32, FontFamily, RichText, Ui};
@@ -20,15 +26,8 @@ use std::{
     time::Instant,
 };
 use tokio::sync::mpsc::UnboundedSender;
+use widgets::*;
 
-pub const DARK: Color32 = Color32::from_rgb(30, 31, 34);
-pub const SIDE: Color32 = Color32::from_rgb(43, 45, 49);
-pub const MAIN: Color32 = Color32::from_rgb(49, 51, 56);
-pub const FIELD: Color32 = Color32::from_rgb(56, 58, 64);
-pub const TEXT: Color32 = Color32::from_rgb(219, 222, 225);
-pub const MUTED: Color32 = Color32::from_rgb(148, 155, 164);
-pub const ACCENT: Color32 = Color32::from_rgb(88, 101, 242);
-pub const RED: Color32 = Color32::from_rgb(240, 98, 98);
 
 pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
@@ -46,12 +45,20 @@ enum Tab {
 enum Action {
     Guild(Id),
     Open(Id),
+    /// Ouvre un dossier de serveurs ou replie une catégorie.
+    Toggle(Id),
     Older(Id),
     Send,
     Reply(Id),
     StartEdit(Id),
     Delete(Id),
     Forget(Id),
+    ToggleMembers,
+    Resend(u64),
+    CancelUpload(u64),
+    React(Id, Emoji, bool),
+    /// Ouvre le choix d'emoji pour ce message, à cet endroit.
+    PickEmoji(Id, egui::Pos2),
     Profile(User),
     Settings(Option<Tab>),
     Typing,
@@ -70,6 +77,7 @@ struct Composer {
     text: String,
     reply: Option<Id>,
     edit: Option<Id>,
+    files: Vec<Upload>,
     focus: bool,
 }
 
@@ -91,6 +99,21 @@ pub struct App {
     at_start: HashSet<Id>,
     last_typing: Option<Instant>,
     profile: Option<User>,
+    /// Endroit du clic qui a ouvert le profil.
+    profile_at: egui::Pos2,
+    /// Bord droit de la liste des salons.
+    side_right: f32,
+    profile_asked: HashSet<Id>,
+    profile_error: HashMap<Id, String>,
+    toggled: HashSet<Id>,
+    emoji_pick: Option<reactions::Picker>,
+    hide_members: bool,
+    watched: Option<members::Watched>,
+    want: Option<(members::Watched, Instant)>,
+    inbox: files::Inbox,
+    sending: Vec<files::Sending>,
+    next_job: u64,
+    theme: u64,
     settings: Option<Tab>,
     search: String,
     hub: Arc<Hub>,
@@ -110,7 +133,7 @@ fn keychain() -> Option<keyring::Entry> {
 impl App {
     pub fn new(cc: &eframe::CreationContext, demo: bool) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        theme(&cc.egui_ctx);
+        setup_style(&cc.egui_ctx);
         let dir = dirs::config_dir().map(|d| d.join("FaultCord")).filter(|_| !demo);
         let voice_path = dir.as_ref().map(|d| d.join("voice.json"));
         let hub = Hub::new(cc.egui_ctx.clone(), voice::Config::load(voice_path.as_ref()));
@@ -134,6 +157,19 @@ impl App {
             at_start: HashSet::new(),
             last_typing: None,
             profile: None,
+            profile_at: egui::Pos2::ZERO,
+            side_right: 0.0,
+            profile_asked: HashSet::new(),
+            profile_error: HashMap::new(),
+            toggled: HashSet::new(),
+            emoji_pick: None,
+            hide_members: false,
+            watched: None,
+            want: None,
+            inbox: Default::default(),
+            sending: vec![],
+            next_job: 0,
+            theme: 0,
             settings: None,
             search: String::new(),
             hub,
@@ -158,6 +194,10 @@ impl App {
     fn start_demo(&mut self) {
         self.store.handle("READY", &demo::ready(), &self.plugins);
         self.store.add_history(demo::GENERAL, &demo::history());
+        for v in demo::profiles() {
+            let p = Profile::parse(&v);
+            self.store.profiles.insert(p.user.id, p);
+        }
         self.store.loaded.extend(self.store.channels.keys().copied());
         self.guild = demo::GUILD;
         self.open(demo::GENERAL);
@@ -171,12 +211,22 @@ impl App {
             }
         }
         #[cfg(debug_assertions)]
+        if let Some(t) = std::env::var("FAULTCORD_THEME").ok().and_then(|t| t.parse().ok()) {
+            self.store.settings.theme = t;
+        }
+        #[cfg(debug_assertions)]
         match std::env::var("FAULTCORD_VIEW").as_deref() {
             Ok("extensions") => self.settings = Some(Tab::Extensions),
             Ok("profil") => self.profile = Some(self.store.me.clone()),
+            Ok("fichiers") => self.demo_files(),
+            Ok("prive") => self.apply(Action::Guild(0)),
             Ok("cache") => self.open(demo::STAFF),
             Ok("voix") => self.settings = Some(Tab::Voice),
             Ok("appel") => self.demo_call(),
+            Ok("partage") => {
+                self.demo_call();
+                self.call_ui.open_picker();
+            }
             _ => {}
         }
     }
@@ -225,6 +275,9 @@ impl App {
                     self.store.handle(&t, &d, &self.plugins);
                     if t == "READY" {
                         self.connecting = false;
+                        self.profile_asked.clear();
+                        // Nouvelle session : Discord a oublié ce que l'on suivait.
+                        self.watched = None;
                         self.at_start.clear();
                         self.loading.clear();
                         if self.guild != 0 {
@@ -240,12 +293,19 @@ impl App {
                     }
                 }
                 Ev::Status(s) => self.status = s,
+                Ev::Profile { user, data: Ok(v) } => {
+                    self.store.profiles.insert(user, Profile::parse(&v));
+                }
+                Ev::Profile { user, data: Err(e) } => {
+                    self.profile_error.insert(user, e);
+                }
                 Ev::History { channel, before, msgs } => {
                     self.loading.remove(&channel);
                     if msgs.len() < 50 {
                         self.at_start.insert(channel);
                     }
                     self.store.add_history(channel, &msgs);
+                    self.ask_members(channel);
                     if before.is_none() {
                         self.store.loaded.insert(channel);
                         if channel == self.store.open {
@@ -256,6 +316,17 @@ impl App {
                 Ev::HistoryFailed { channel, error } => {
                     self.loading.remove(&channel);
                     self.history_error.insert(channel, error);
+                }
+                Ev::Uploaded { job, done } => {
+                    if let Some(s) = self.sending.iter_mut().find(|s| s.job == job) {
+                        s.done = done;
+                    }
+                }
+                Ev::UploadEnd { job, result: Ok(()) } => self.sending.retain(|s| s.job != job),
+                Ev::UploadEnd { job, result: Err(e) } => {
+                    if let Some(s) = self.sending.iter_mut().find(|s| s.job == job) {
+                        s.error = Some(e);
+                    }
                 }
                 Ev::SendFailed { channel, content, error } => {
                     // On rend le texte pour ne pas le perdre.
@@ -269,9 +340,24 @@ impl App {
         }
     }
 
+    /// Pseudos et couleurs des auteurs que l'on ne connaît pas encore.
+    fn ask_members(&self, channel: Id) {
+        let guild = self.store.channels.get(&channel).map_or(0, |c| c.guild);
+        let Some(msgs) = self.store.messages.get(&channel).filter(|_| guild != 0) else { return };
+        let unknown = |u: &Id| !self.store.members.contains_key(&(guild, *u));
+        let users: HashSet<Id> = msgs.values().map(|m| m.author.id).filter(unknown).collect();
+        if !users.is_empty() {
+            self.send(Cmd::Members { guild, users: users.into_iter().take(100).collect() });
+        }
+    }
+
     fn ack(&mut self) {
         let c = self.store.open;
-        self.store.unread.remove(&c);
+        // Rien de nouveau : inutile d'écrire à Discord à chaque ouverture.
+        if !self.store.unread.remove(&c) && !self.store.mentions.contains_key(&c) {
+            return;
+        }
+        self.store.mentions.remove(&c);
         if let Some(m) = self.store.messages.get(&c).and_then(|m| m.keys().next_back()) {
             self.send(Cmd::Ack { channel: c, message: *m });
         }
@@ -282,12 +368,16 @@ impl App {
         if ch.is_voice() && self.store.can_view(ch) {
             self.send(Cmd::Voice(VoiceCmd::Join { guild: ch.guild, channel: c }));
         }
+        let ch_private = ch.guild == 0;
         let readable = ch.is_text() && self.store.can_view(ch);
         self.last_channel.insert(ch.guild, c);
         if self.store.open != c {
             self.composer = Composer { focus: true, ..Default::default() };
         }
         self.store.open = c;
+        if ch_private {
+            self.send(Cmd::CallState(c));
+        }
         self.history_error.remove(&c);
         if !readable {
             return;
@@ -300,6 +390,9 @@ impl App {
     }
 
     fn logout(&mut self) {
+        for s in std::mem::take(&mut self.sending) {
+            self.send(Cmd::CancelUpload(s.job));
+        }
         self.send(Cmd::Logout);
         if !self.demo {
             if let Some(k) = keychain() {
@@ -315,6 +408,9 @@ impl App {
         self.connecting = false;
         self.settings = None;
         self.profile = None;
+        self.profile_asked.clear();
+        self.profile_error.clear();
+        self.toggled.clear();
         self.guild = 0;
         self.status.clear();
         self.login = Default::default();
@@ -327,12 +423,13 @@ impl App {
         match a {
             Action::Guild(g) => {
                 self.guild = g;
+                self.watched = None;
                 if g != 0 {
                     self.send(Cmd::Subscribe(g));
                 }
                 let c = self.last_channel.get(&g).copied().or_else(|| {
                     if g == 0 {
-                        return None;
+                        return self.store.dms().first().map(|c| c.id);
                     }
                     let all = self.store.guild_channels(g);
                     // Jamais un salon vocal : l'ouvrir ferait entrer dans l'appel.
@@ -344,6 +441,11 @@ impl App {
                 }
             }
             Action::Open(c) => self.open(c),
+            Action::Toggle(k) => {
+                if !self.toggled.remove(&k) {
+                    self.toggled.insert(k);
+                }
+            }
             Action::Older(before) => {
                 if self.loading.insert(channel) {
                     self.send(Cmd::History { channel, before: Some(before) });
@@ -358,7 +460,7 @@ impl App {
             Action::StartEdit(m) => {
                 if let Some(msg) = self.store.messages.get(&channel).and_then(|c| c.get(&m)) {
                     self.composer =
-                        Composer { text: msg.content.clone(), edit: Some(m), reply: None, focus: true };
+                        Composer { text: msg.content.clone(), edit: Some(m), focus: true, ..Default::default() };
                 }
             }
             Action::Delete(message) => {
@@ -373,7 +475,28 @@ impl App {
                     c.remove(&m);
                 }
             }
-            Action::Profile(u) => self.profile = Some(u),
+            Action::ToggleMembers => self.hide_members ^= true,
+            Action::Resend(job) => self.run_job(job),
+            Action::CancelUpload(job) => self.cancel_job(job),
+            Action::React(message, emoji, on) => {
+                if self.demo {
+                    let event = if on { "MESSAGE_REACTION_ADD" } else { "MESSAGE_REACTION_REMOVE" };
+                    let id = (emoji.id != 0).then(|| emoji.id.to_string());
+                    let d = serde_json::json!({"user_id": self.store.me.id.to_string(), "channel_id": channel.to_string(),
+                        "message_id": message.to_string(), "emoji": {"id": id, "name": emoji.name}});
+                    self.store.handle(event, &d, &self.plugins);
+                }
+                self.send(Cmd::React { channel, message, emoji, on });
+            }
+            Action::PickEmoji(message, at) => self.emoji_pick = Some(reactions::Picker::new(channel, message, at)),
+            Action::Profile(u) => {
+                // Une erreur passée ne doit pas empêcher de réessayer.
+                if self.profile_error.contains_key(&u.id) {
+                    self.profile_asked.remove(&u.id);
+                }
+                self.fetch_profile(u.id);
+                self.profile = Some(u);
+            }
             Action::Settings(t) => self.settings = t,
             Action::Typing => {
                 if !self.plugins.block_typing()
@@ -405,55 +528,41 @@ impl App {
 
     fn submit(&mut self) {
         let content = self.composer.text.trim().to_owned();
-        if content.is_empty() {
+        if content.is_empty() && self.composer.files.is_empty() {
             return;
         }
         let channel = self.store.open;
         let mut msg = Outgoing { content, reply_to: self.composer.reply, ping_reply: true };
         self.plugins.before_send(&mut msg);
         let edit = self.composer.edit;
+        let files = std::mem::take(&mut self.composer.files);
         self.composer = Composer { focus: true, ..Default::default() };
         self.last_typing = None;
         if self.demo {
-            self.demo_send(edit, &msg);
+            self.demo_send(edit, &msg, &files);
         } else if let Some(message) = edit {
             self.send(Cmd::Edit { channel, message, content: msg.content });
         } else {
             let guild = self.store.channels.get(&channel).map_or(0, |c| c.guild);
-            self.send(Cmd::Send { guild, channel, msg });
+            if files.is_empty() {
+                self.send(Cmd::Send { guild, channel, msg, files, job: 0 });
+            } else {
+                self.start_sending(guild, channel, msg, files);
+            }
         }
     }
 
-    fn demo_send(&mut self, edit: Option<Id>, msg: &Outgoing) {
+    fn demo_send(&mut self, edit: Option<Id>, msg: &Outgoing, files: &[Upload]) {
+        let files: Vec<_> = files.iter().map(|f| serde_json::json!({"filename": f.name})).collect();
         let now = ((chrono::Utc::now().timestamp_millis() - 1_420_070_400_000) as u64) << 22;
         let me = &self.store.me;
         let d = serde_json::json!({
             "id": edit.unwrap_or(now).to_string(), "channel_id": self.store.open.to_string(),
-            "type": 0, "content": msg.content,
+            "type": 0, "content": msg.content, "attachments": files,
             "author": {"id": me.id.to_string(), "username": me.username, "global_name": me.global_name},
         });
         let event = if edit.is_some() { "MESSAGE_UPDATE" } else { "MESSAGE_CREATE" };
         self.store.handle(event, &d, &self.plugins);
-    }
-
-    fn profile_window(&mut self, ctx: &egui::Context) {
-        let Some(u) = self.profile.clone() else { return };
-        let modal = egui::Modal::new("profil".into())
-            .frame(egui::Frame::new().fill(DARK).corner_radius(10).inner_margin(20))
-            .show(ctx, |ui| {
-                ui.set_width(300.0);
-                avatar(ui, &u, 80.0);
-                ui.add_space(8.0);
-                ui.label(RichText::new(u.display()).size(20.0).family(bold()).color(Color32::WHITE));
-                ui.label(RichText::new(&u.username).color(MUTED));
-                ui.add_space(6.0);
-                badges(ui, &self.plugins, &u, self.store.me.id, 24.0);
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("Compte créé le {}", date(u.id, "%d/%m/%Y"))).color(MUTED));
-            });
-        if modal.should_close() {
-            self.profile = None;
-        }
     }
 
     #[cfg(debug_assertions)]
@@ -504,6 +613,10 @@ impl eframe::App for App {
         self.poll();
         #[cfg(debug_assertions)]
         self.screenshot(ctx);
+        if self.theme != self.store.settings.theme {
+            self.theme = self.store.settings.theme;
+            set_theme(ctx, self.theme);
+        }
         if !self.store.ready {
             return self.login_screen(ctx);
         }
@@ -516,10 +629,12 @@ impl eframe::App for App {
         if self.settings.is_some() {
             self.settings_screen(ctx, &mut actions);
         } else {
+            self.collect_files(ctx);
             self.sidebar(ctx, &mut actions);
             self.chat(ctx, &mut actions);
         }
         self.profile_window(ctx);
+        self.emoji_window(ctx, &mut actions);
         self.call_windows(ctx, &mut actions);
         if let Some((e, at)) = &self.error {
             egui::Area::new("erreur".into())
@@ -538,6 +653,9 @@ impl eframe::App for App {
                 ctx.request_repaint_after(std::time::Duration::from_secs(1));
             }
         }
+        if actions.iter().any(|a| matches!(a, Action::Profile(_))) {
+            self.profile_at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+        }
         actions.into_iter().for_each(|a| self.apply(a));
     }
 }
@@ -553,22 +671,48 @@ fn avatar(ui: &mut Ui, u: &User, size: f32) -> egui::Response {
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn badges(ui: &mut Ui, plugins: &Plugins, u: &User, me: Id, size: f32) {
+fn badges(ui: &mut Ui, all: Vec<Badge>, size: f32) {
+    if all.is_empty() {
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        for b in plugins.badges(u, me) {
-            ui.add(egui::Image::new(b.icon).fit_to_exact_size(egui::vec2(size, size))).on_hover_text(b.name);
+        for b in all {
+            let img = egui::Image::new(b.icon).show_loading_spinner(false);
+            ui.add(img.fit_to_exact_size(egui::vec2(size, size))).on_hover_text(b.name);
         }
     });
 }
 
-fn date(id: Id, format: &str) -> String {
-    chrono::DateTime::from_timestamp_millis(snowflake_ms(id))
-        .map(|d| d.with_timezone(&chrono::Local).format(format).to_string())
-        .unwrap_or_default()
+fn local(id: Id) -> chrono::DateTime<chrono::Local> {
+    chrono::DateTime::from_timestamp_millis(snowflake_ms(id)).unwrap_or_default().with_timezone(&chrono::Local)
+}
+/// « 8 mars 2026 »
+fn long_date(id: Id) -> String {
+    use chrono::Datelike;
+    const MONTHS: [&str; 12] = [
+        "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre",
+        "décembre",
+    ];
+    let d = local(id);
+    format!("{} {} {}", d.day(), MONTHS[d.month0() as usize], d.year())
+}
+/// « Aujourd'hui à 14:02 »
+fn when(id: Id) -> String {
+    let d = local(id);
+    match (chrono::Local::now().date_naive() - d.date_naive()).num_days() {
+        0 => d.format("Aujourd'hui à %H:%M"),
+        1 => d.format("Hier à %H:%M"),
+        _ => d.format("%d/%m/%Y %H:%M"),
+    }
+    .to_string()
 }
 
-fn theme(ctx: &egui::Context) {
+fn date(id: Id, format: &str) -> String {
+    local(id).format(format).to_string()
+}
+
+fn setup_style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     let mut fonts = egui::FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Proportional].clone();
@@ -587,6 +731,16 @@ fn theme(ctx: &egui::Context) {
             }
         }
     }
+    // Windows 11, sinon Windows 10 : mêmes codes dans les deux polices.
+    let mut symbols = vec![];
+    for file in ["SegoeIcons.ttf", "segmdl2.ttf"] {
+        if let Ok(bytes) = std::fs::read(std::path::Path::new(r"C:\Windows\Fonts").join(file)) {
+            fonts.font_data.insert(file.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            symbols.push(file.to_owned());
+        }
+    }
+    symbols.extend(heavy.iter().cloned());
+    fonts.families.insert(icons(), symbols);
     fonts.families.insert(bold(), heavy);
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|s| {
@@ -597,16 +751,7 @@ fn theme(ctx: &egui::Context) {
                 _ => 15.0,
             };
         }
-        let v = &mut s.visuals;
-        v.panel_fill = MAIN;
-        v.window_fill = DARK;
-        v.extreme_bg_color = DARK;
-        v.override_text_color = None;
-        v.widgets.noninteractive.fg_stroke.color = TEXT;
-        v.widgets.inactive.fg_stroke.color = TEXT;
-        v.hyperlink_color = Color32::from_rgb(0, 168, 252);
-        v.selection.bg_fill = Color32::from_rgb(68, 71, 84);
-        v.selection.stroke.color = Color32::WHITE;
         s.spacing.button_padding = egui::vec2(10.0, 5.0);
     });
+    set_theme(ctx, 0);
 }

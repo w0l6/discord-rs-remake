@@ -48,7 +48,7 @@ pub struct Params {
 pub enum Ctl {
     Audio(Vec<u8>),
     AudioEnd,
-    VideoOn { w: usize, h: usize, bitrate: u32 },
+    VideoOn { w: usize, h: usize, bitrate: u32, fps: u32 },
     Video(Vec<u8>),
     VideoOff,
     SourceEnded,
@@ -517,14 +517,14 @@ impl Conn {
                     self.speak(false).await?;
                 }
             }
-            Ctl::VideoOn { w, h, bitrate } => {
+            Ctl::VideoOn { w, h, bitrate, fps } => {
                 if self.p.role == Role::Share {
                     self.speak(true).await?;
                 }
                 self.video_on = true;
                 let kind = if self.p.role == Role::Share { "screen" } else { "video" };
                 let stream = json!({"type": kind, "rid": "100", "ssrc": self.video.ssrc, "active": true,
-                    "quality": 100, "rtx_ssrc": self.rtx.ssrc, "max_bitrate": bitrate, "max_framerate": video::FPS,
+                    "quality": 100, "rtx_ssrc": self.rtx.ssrc, "max_bitrate": bitrate, "max_framerate": fps,
                     "max_resolution": {"type": "fixed", "width": w, "height": h}});
                 self.json(json!({"op": 12, "d": {"audio_ssrc": self.audio.ssrc, "video_ssrc": self.video.ssrc,
                     "rtx_ssrc": self.rtx.ssrc, "streams": [stream]}}))
