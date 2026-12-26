@@ -1,7 +1,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn sidebar(&self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    pub(super) fn sidebar(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         egui::SidePanel::left("serveurs")
             .exact_width(68.0)
             .resizable(false)
@@ -37,7 +37,10 @@ impl App {
                 egui::TopBottomPanel::bottom("moi")
                     .show_separator_line(false)
                     .frame(egui::Frame::new().fill(Color32::from_rgb(35, 36, 40)).inner_margin(8))
-                    .show_inside(ui, |ui| self.me_bar(ui, actions));
+                    .show_inside(ui, |ui| {
+                        self.call_bar(ui, actions);
+                        self.me_bar(ui, actions);
+                    });
                 egui::Frame::new().inner_margin(8).show(ui, |ui| {
                     let title = self.store.guilds.get(&self.guild).map_or("Messages privés", |g| &g.name);
                     ui.add(egui::Label::new(RichText::new(title).size(16.0).family(bold()).color(Color32::WHITE)).truncate());
@@ -61,6 +64,7 @@ impl App {
                 actions.push(Action::Profile(me.clone()));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.mic_buttons(ui, actions);
                 if ui.button("⚙").on_hover_text("Paramètres et extensions").clicked() {
                     actions.push(Action::Settings(Some(Tab::Extensions)));
                 }
@@ -121,6 +125,9 @@ impl App {
                 .truncate();
             if ui.add_sized([ui.available_width(), 30.0], left(b)).clicked() {
                 actions.push(Action::Open(c.id));
+            }
+            if c.is_voice() {
+                self.voice_members(ui, c.id, actions);
             }
         }
     }

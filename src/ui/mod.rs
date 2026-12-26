@@ -1,3 +1,4 @@
+mod call;
 mod chat;
 mod login;
 mod markdown;
@@ -10,6 +11,7 @@ use crate::{
     net::{self, Cmd, Ev},
     plugins::{Outgoing, Plugins},
     store::Store,
+    voice::{self, CallView, Hub, VoiceCmd},
 };
 use eframe::egui::{self, Color32, FontFamily, RichText, Ui};
 use std::{
@@ -36,6 +38,7 @@ pub fn bold() -> FontFamily {
 enum Tab {
     Account,
     Extensions,
+    Voice,
     About,
 }
 
@@ -53,6 +56,13 @@ enum Action {
     Settings(Option<Tab>),
     Typing,
     Logout,
+    Voice(VoiceCmd),
+    /// Appeler une conversation privée.
+    Call(Id),
+    Decline(Id),
+    Mute,
+    Deafen,
+    PickShare,
 }
 
 #[derive(Default)]
@@ -83,6 +93,10 @@ pub struct App {
     profile: Option<User>,
     settings: Option<Tab>,
     search: String,
+    hub: Arc<Hub>,
+    voice_path: Option<std::path::PathBuf>,
+    call: Option<CallView>,
+    call_ui: call::CallUi,
     #[cfg(debug_assertions)]
     shot: Option<(String, Instant, bool)>,
     #[cfg(debug_assertions)]
@@ -97,11 +111,14 @@ impl App {
     pub fn new(cc: &eframe::CreationContext, demo: bool) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme(&cc.egui_ctx);
-        let (cmd, events) = net::spawn(cc.egui_ctx.clone());
-        let config = dirs::config_dir().map(|d| d.join("FaultCord").join("extensions.json"));
+        let dir = dirs::config_dir().map(|d| d.join("FaultCord")).filter(|_| !demo);
+        let voice_path = dir.as_ref().map(|d| d.join("voice.json"));
+        let hub = Hub::new(cc.egui_ctx.clone(), voice::Config::load(voice_path.as_ref()));
+        let (cmd, events) = net::spawn(cc.egui_ctx.clone(), hub.clone());
+        let config = dir.map(|d| d.join("extensions.json"));
         let mut app = Self {
             store: Store::default(),
-            plugins: Plugins::new(config.filter(|_| !demo)),
+            plugins: Plugins::new(config),
             cmd,
             events,
             demo,
@@ -119,6 +136,10 @@ impl App {
             profile: None,
             settings: None,
             search: String::new(),
+            hub,
+            voice_path,
+            call: None,
+            call_ui: Default::default(),
             #[cfg(debug_assertions)]
             shot: std::env::var("FAULTCORD_SHOT").ok().map(|p| (p, Instant::now(), false)),
             #[cfg(debug_assertions)]
@@ -154,6 +175,8 @@ impl App {
             Ok("extensions") => self.settings = Some(Tab::Extensions),
             Ok("profil") => self.profile = Some(self.store.me.clone()),
             Ok("cache") => self.open(demo::STAFF),
+            Ok("voix") => self.settings = Some(Tab::Voice),
+            Ok("appel") => self.demo_call(),
             _ => {}
         }
     }
@@ -177,6 +200,9 @@ impl App {
     }
 
     fn poll(&mut self) {
+        for w in self.hub.take_warnings() {
+            self.fail(w);
+        }
         while let Ok(e) = self.events.try_recv() {
             match e {
                 Ev::Qr(url) => self.login.set_qr(&url),
@@ -188,6 +214,9 @@ impl App {
                     }
                     self.connect(t);
                 }
+                Ev::MfaNeeded { ticket, instance } => self.login.ask_code(ticket, instance),
+                Ev::LoginFailed(e) => self.login.refused(e),
+                Ev::Voice(v) => self.call = v,
                 Ev::AuthFailed => {
                     self.logout();
                     self.login.fail("Discord a refusé cette session. Reconnecte-toi.".into());
@@ -201,8 +230,10 @@ impl App {
                         if self.guild != 0 {
                             self.send(Cmd::Subscribe(self.guild));
                         }
-                        if self.store.open != 0 {
-                            self.open(self.store.open);
+                        // Rouvrir un salon vocal y ferait entrer sans demande.
+                        let open = self.store.open;
+                        if self.store.channels.get(&open).is_some_and(Channel::is_text) {
+                            self.open(open);
                         }
                     } else if t == "MESSAGE_CREATE" && id(&d["channel_id"]) == self.store.open {
                         self.ack();
@@ -248,6 +279,9 @@ impl App {
 
     fn open(&mut self, c: Id) {
         let Some(ch) = self.store.channels.get(&c) else { return };
+        if ch.is_voice() && self.store.can_view(ch) {
+            self.send(Cmd::Voice(VoiceCmd::Join { guild: ch.guild, channel: c }));
+        }
         let readable = ch.is_text() && self.store.can_view(ch);
         self.last_channel.insert(ch.guild, c);
         if self.store.open != c {
@@ -284,6 +318,7 @@ impl App {
         self.guild = 0;
         self.status.clear();
         self.login = Default::default();
+        self.call = None;
         self.send(Cmd::StartQr);
     }
 
@@ -300,6 +335,7 @@ impl App {
                         return None;
                     }
                     let all = self.store.guild_channels(g);
+                    // Jamais un salon vocal : l'ouvrir ferait entrer dans l'appel.
                     all.iter().find(|c| c.is_text() && self.store.can_view(c)).map(|c| c.id)
                 });
                 match c {
@@ -348,6 +384,22 @@ impl App {
                 }
             }
             Action::Logout => self.logout(),
+            Action::Voice(c) => {
+                if self.demo && matches!(c, VoiceCmd::Leave) {
+                    self.call = None;
+                }
+                self.send(Cmd::Voice(c));
+            }
+            Action::Call(c) => {
+                self.send(Cmd::Voice(VoiceCmd::Join { guild: 0, channel: c }));
+                if !self.store.calls.contains_key(&c) {
+                    self.send(Cmd::Ring(c));
+                }
+            }
+            Action::Decline(c) => self.send(Cmd::StopRinging(c)),
+            Action::Mute => self.toggle(false),
+            Action::Deafen => self.toggle(true),
+            Action::PickShare => self.call_ui.open_picker(),
         }
     }
 
@@ -468,6 +520,7 @@ impl eframe::App for App {
             self.chat(ctx, &mut actions);
         }
         self.profile_window(ctx);
+        self.call_windows(ctx, &mut actions);
         if let Some((e, at)) = &self.error {
             egui::Area::new("erreur".into())
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 16.0])

@@ -3,6 +3,16 @@ use crate::{model::*, plugins::Plugins};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[derive(Clone, Debug, Default)]
+pub struct VoiceState {
+    pub guild: Id,
+    pub channel: Id,
+    pub mute: bool,
+    pub deaf: bool,
+    pub video: bool,
+    pub stream: bool,
+}
+
 #[derive(Default)]
 pub struct Store {
     pub me: User,
@@ -12,6 +22,10 @@ pub struct Store {
     pub channels: HashMap<Id, Channel>,
     pub messages: HashMap<Id, BTreeMap<Id, Message>>,
     pub loaded: HashSet<Id>,
+    /// Présence vocale de chaque personne connue.
+    pub voice: HashMap<Id, VoiceState>,
+    /// Appels privés en cours, avec les personnes que ça sonne.
+    pub calls: HashMap<Id, Vec<Id>>,
     pub unread: HashSet<Id>,
     /// Salon ouvert : ses messages ne comptent pas comme non lus.
     pub open: Id,
@@ -61,6 +75,17 @@ impl Store {
             "CHANNEL_DELETE" => {
                 self.channels.remove(&id(&d["id"]));
             }
+            "VOICE_STATE_UPDATE" => self.on_voice(d, id(&d["guild_id"])),
+            "CALL_CREATE" | "CALL_UPDATE" => {
+                let c = id(&d["channel_id"]);
+                self.calls.insert(c, list(&d["ringing"]).iter().map(id).collect());
+                for v in list(&d["voice_states"]) {
+                    self.on_voice(v, 0);
+                }
+            }
+            "CALL_DELETE" => {
+                self.calls.remove(&id(&d["channel_id"]));
+            }
             "MESSAGE_CREATE" => {
                 let m = Message::parse(d);
                 if let Some(c) = self.channels.get_mut(&m.channel) {
@@ -88,6 +113,8 @@ impl Store {
         self.guilds.clear();
         self.guild_order.clear();
         self.channels.clear();
+        self.voice.clear();
+        self.calls.clear();
         // Des messages ont pu être manqués : on rechargera l'historique.
         self.loaded.clear();
         for (i, g) in list(&d["guilds"]).iter().enumerate() {
@@ -126,9 +153,58 @@ impl Store {
             let c = Channel::parse(c, gid, &self.users);
             self.channels.insert(c.id, c);
         }
+        for u in list(&v["members"]).iter().map(|m| &m["user"]).filter(|u| u["username"].is_string()) {
+            self.users.insert(id(&u["id"]), User::parse(u));
+        }
+        for s in list(&v["voice_states"]) {
+            self.on_voice(s, gid);
+        }
         if self.guilds.insert(gid, guild).is_none() {
             self.guild_order.push(gid);
         }
+    }
+
+    fn on_voice(&mut self, d: &Value, guild: Id) {
+        let (user, channel) = (id(&d["user_id"]), id(&d["channel_id"]));
+        if d["member"]["user"]["username"].is_string() {
+            self.users.insert(user, User::parse(&d["member"]["user"]));
+        }
+        if channel == 0 {
+            if self.voice.get(&user).is_some_and(|v| v.guild == guild) {
+                self.voice.remove(&user);
+            }
+            return;
+        }
+        let on = |k: &str| d[k].as_bool() == Some(true);
+        let state = VoiceState {
+            guild,
+            channel,
+            mute: on("self_mute") || on("mute"),
+            deaf: on("self_deaf") || on("deaf"),
+            video: on("self_video"),
+            stream: on("self_stream"),
+        };
+        self.voice.insert(user, state);
+    }
+
+    /// Personnes présentes dans un salon vocal ou un appel.
+    pub fn in_voice(&self, channel: Id) -> Vec<(User, &VoiceState)> {
+        let mut all: Vec<_> = self
+            .voice
+            .iter()
+            .filter(|(_, v)| v.channel == channel)
+            .map(|(u, v)| (self.user(*u, channel), v))
+            .collect();
+        all.sort_by_key(|(u, _)| (u.display().to_lowercase(), u.id));
+        all
+    }
+    fn user(&self, user: Id, channel: Id) -> User {
+        if user == self.me.id {
+            return self.me.clone();
+        }
+        let friend = || self.channels.get(&channel)?.recipients.iter().find(|r| r.id == user);
+        let unknown = || User { id: user, username: "Inconnu".into(), ..Default::default() };
+        self.users.get(&user).or_else(friend).cloned().unwrap_or_else(unknown)
     }
 
     fn on_edit(&mut self, d: &Value, plugins: &Plugins) {
@@ -268,6 +344,21 @@ mod tests {
         demo::live_events().iter().for_each(|(e, d)| s.handle(e, d, &p));
         assert_eq!(s.messages[&demo::GENERAL].len(), n - 1);
         assert!(s.messages[&demo::GENERAL].values().all(|m| !m.deleted && m.history.is_empty()));
+    }
+
+    #[test]
+    fn voice_presence_follows_joins_and_leaves() {
+        let (mut s, p) = demo_store();
+        let before = s.in_voice(demo::VOICE).len();
+        let mut d = json!({"guild_id": demo::GUILD.to_string(), "user_id": "5", "channel_id": demo::VOICE.to_string(),
+                           "self_stream": true, "member": {"user": {"id": "5", "username": "zoe"}}});
+        s.handle("VOICE_STATE_UPDATE", &d, &p);
+        let now = s.in_voice(demo::VOICE);
+        assert_eq!(now.len(), before + 1);
+        assert!(now.iter().any(|(u, v)| u.username == "zoe" && v.stream));
+        d["channel_id"] = Value::Null;
+        s.handle("VOICE_STATE_UPDATE", &d, &p);
+        assert_eq!(s.in_voice(demo::VOICE).len(), before);
     }
 
     #[test]

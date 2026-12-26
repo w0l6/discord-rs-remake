@@ -15,6 +15,12 @@ impl App {
                 let sign = if c.guild == 0 { "@" } else { "#" };
                 ui.label(RichText::new(sign).size(18.0).color(MUTED));
                 ui.label(RichText::new(&c.name).size(16.0).family(bold()).color(Color32::WHITE));
+                if c.guild == 0 && self.call.as_ref().is_none_or(|v| v.channel != c.id) {
+                    let ongoing = self.store.calls.contains_key(&c.id);
+                    if ui.button(if ongoing { "📞 Rejoindre l'appel" } else { "📞 Appeler" }).clicked() {
+                        actions.push(Action::Call(c.id));
+                    }
+                }
                 if !c.topic.is_empty() {
                     ui.separator();
                     let topic = c.topic.replace('\n', " ");
@@ -26,10 +32,22 @@ impl App {
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.hidden_channel(ui, &c));
             return;
         }
+        if c.is_voice() {
+            egui::CentralPanel::default().frame(frame.inner_margin(16)).show(ctx, |ui| self.call_grid(ui, &c, actions));
+            return;
+        }
+        if self.call.as_ref().is_some_and(|v| v.channel == c.id) {
+            egui::TopBottomPanel::top("appel")
+                .resizable(true)
+                .default_height(300.0)
+                .height_range(140.0..=ctx.screen_rect().height() * 0.7)
+                .frame(egui::Frame::new().fill(DARK).inner_margin(12))
+                .show(ctx, |ui| self.call_grid(ui, &c, actions));
+        }
         if !c.is_text() {
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                 ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("Ce type de salon (vocal, forum…) n'est pas encore pris en charge.").color(MUTED));
+                    ui.label(RichText::new("Ce type de salon (forum…) n'est pas encore pris en charge.").color(MUTED));
                 });
             });
             return;

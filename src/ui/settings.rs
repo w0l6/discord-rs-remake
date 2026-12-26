@@ -12,7 +12,7 @@ impl App {
                 ui.label(RichText::new("Paramètres").size(18.0).family(bold()).color(Color32::WHITE));
                 ui.add_space(10.0);
                 for (t, name) in
-                    [(Tab::Account, "Mon compte"), (Tab::Extensions, "Extensions"), (Tab::About, "À propos")]
+                    [(Tab::Account, "Mon compte"), (Tab::Extensions, "Extensions"), (Tab::Voice, "Voix et vidéo"), (Tab::About, "À propos")]
                 {
                     let b = egui::Button::new(name).selected(tab == t).frame_when_inactive(tab == t).right_text("");
                     if ui.add_sized([ui.available_width(), 34.0], b).clicked() {
@@ -33,6 +33,7 @@ impl App {
                 match tab {
                     Tab::Account => self.account(ui, actions),
                     Tab::Extensions => self.extensions(ui),
+                    Tab::Voice => self.voice_settings(ui, actions),
                     Tab::About => about(ui),
                 }
             });
@@ -104,7 +105,7 @@ fn about(ui: &mut Ui) {
     ui.label("Client Discord natif en Rust, sans Electron. Projet non officiel, sans lien avec Discord Inc.");
 }
 
-fn title(ui: &mut Ui, s: &str) {
+pub(super) fn title(ui: &mut Ui, s: &str) {
     ui.label(RichText::new(s).size(24.0).family(bold()).color(Color32::WHITE));
     ui.add_space(14.0);
 }

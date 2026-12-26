@@ -7,10 +7,28 @@ pub struct Login {
     scanned: bool,
     error: Option<String>,
     token: String,
+    email: String,
+    password: String,
+    code: String,
+    /// Ticket et session du second facteur en cours.
+    mfa: Option<(String, String)>,
+    busy: bool,
+    refused: Option<String>,
 }
 impl Login {
     pub fn set_qr(&mut self, url: &str) {
-        *self = Self { qr: QrCode::new(url).ok(), token: std::mem::take(&mut self.token), ..Default::default() };
+        self.qr = QrCode::new(url).ok();
+        self.scanned = false;
+        self.error = None;
+    }
+    pub fn ask_code(&mut self, ticket: String, instance: String) {
+        self.mfa = Some((ticket, instance));
+        self.busy = false;
+        self.refused = None;
+    }
+    pub fn refused(&mut self, e: String) {
+        self.busy = false;
+        self.refused = Some(e);
     }
     pub fn scanned(&mut self) {
         self.scanned = true;
@@ -24,10 +42,10 @@ impl Login {
 
 impl App {
     pub fn login_screen(&mut self, ctx: &egui::Context) {
-        let (mut retry, mut manual, mut cancel) = (false, None, false);
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(DARK)).show(ctx, |ui| {
+        let (mut retry, mut manual, mut cancel, mut submit) = (false, None, false, None);
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(SIDE)).show(ctx, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() - 560.0).max(20.0) / 2.0);
+                ui.add_space((ui.available_height() - 700.0).max(20.0) / 2.0);
                 ui.label(RichText::new("FaultCord").size(34.0).family(bold()).color(Color32::WHITE));
                 ui.add_space(14.0);
                 if self.connecting {
@@ -54,12 +72,17 @@ impl App {
                     ui.label("Préparation du QR code…");
                 }
                 ui.add_space(18.0);
-                ui.collapsing("Se connecter avec un token", |ui| {
+                ui.scope(|ui| {
+                    ui.set_max_width(320.0);
+                    submit = l.form(ui);
+                    ui.add_space(10.0);
+                    ui.collapsing("Se connecter avec un token", |ui| {
                     ui.label(RichText::new("Il donne un accès complet à ton compte : ne le partage jamais.").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut l.token).password(true).desired_width(360.0));
+                    ui.add(egui::TextEdit::singleline(&mut l.token).password(true).desired_width(300.0));
                     if ui.add_enabled(!l.token.trim().is_empty(), egui::Button::new("Se connecter")).clicked() {
                         manual = Some(std::mem::take(&mut l.token).trim().to_owned());
                     }
+                    });
                 });
                 ui.add_space(14.0);
                 ui.label(
@@ -73,6 +96,9 @@ impl App {
             self.login = Default::default();
             self.send(Cmd::StartQr);
         }
+        if let Some(c) = submit {
+            self.send(c);
+        }
         if cancel {
             self.logout();
         }
@@ -82,6 +108,58 @@ impl App {
             }
             self.connect(t);
         }
+    }
+}
+
+impl Login {
+    /// E-mail et mot de passe, puis code de double authentification.
+    fn form(&mut self, ui: &mut Ui) -> Option<Cmd> {
+        ui.label(RichText::new("ou avec ton e-mail").color(MUTED));
+        let field = |ui: &mut Ui, text: &mut String, hint: &str, secret: bool| {
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .hint_text(hint)
+                    .password(secret)
+                    .desired_width(f32::INFINITY)
+                    .margin(8),
+            );
+        };
+        if self.mfa.is_some() {
+            field(ui, &mut self.code, "Code à 6 chiffres de ton application 2FA", false);
+        } else {
+            field(ui, &mut self.email, "E-mail ou téléphone", false);
+            field(ui, &mut self.password, "Mot de passe", true);
+        }
+        if let Some(e) = &self.refused {
+            ui.colored_label(RED, e);
+        }
+        let ready = match self.mfa {
+            Some(_) => !self.code.trim().is_empty(),
+            None => !self.email.trim().is_empty() && !self.password.is_empty(),
+        };
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let button = egui::Button::new(RichText::new("Se connecter").color(Color32::WHITE)).fill(ACCENT);
+        let clicked = ui.add_enabled(ready && !self.busy, button).clicked();
+        if self.mfa.is_some() && ui.small_button("Retour").clicked() {
+            self.mfa = None;
+            self.code.clear();
+            return None;
+        }
+        if !ready || self.busy || !(clicked || enter) {
+            return None;
+        }
+        self.busy = true;
+        self.refused = None;
+        Some(match &self.mfa {
+            Some((t, i)) => Cmd::Mfa {
+                ticket: t.clone(),
+                instance: i.clone(),
+                code: std::mem::take(&mut self.code).replace(' ', ""),
+            },
+            None => {
+                Cmd::Login { email: self.email.trim().to_owned(), password: std::mem::take(&mut self.password) }
+            }
+        })
     }
 }
 

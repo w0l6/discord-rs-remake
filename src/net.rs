@@ -1,11 +1,18 @@
 //! Réseau : tourne sur son propre thread et dialogue avec l'interface par canaux.
-use crate::{model::*, plugins::Outgoing};
+use crate::{
+    model::*,
+    plugins::Outgoing,
+    voice::{self, CallView, Hub, VoiceCmd},
+};
 use base64::{engine::general_purpose as b64, Engine};
 use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
 use rsa::{pkcs8::EncodePublicKey, sha2::Sha256, Oaep, RsaPrivateKey};
 use serde_json::{json, Value};
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::{mpsc, Arc},
+    time::Duration,
+};
 use tokio::{
     sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
@@ -22,6 +29,9 @@ const REMOTE_AUTH: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
 
 pub enum Cmd {
     StartQr,
+    Login { email: String, password: String },
+    /// Code à 6 chiffres demandé après le mot de passe.
+    Mfa { ticket: String, instance: String, code: String },
     Connect(String),
     Logout,
     Subscribe(Id),
@@ -31,6 +41,10 @@ pub enum Cmd {
     Delete { channel: Id, message: Id },
     Ack { channel: Id, message: Id },
     Typing(Id),
+    /// Faire sonner un appel privé, ou refuser le sien.
+    Ring(Id),
+    StopRinging(Id),
+    Voice(VoiceCmd),
 }
 
 pub enum Ev {
@@ -39,6 +53,9 @@ pub enum Ev {
     QrScanned,
     QrFailed(String),
     Token(String),
+    MfaNeeded { ticket: String, instance: String },
+    LoginFailed(String),
+    Voice(Option<CallView>),
     Dispatch(String, Value),
     Status(String),
     AuthFailed,
@@ -57,7 +74,7 @@ impl Out {
     }
 }
 
-pub fn spawn(ctx: egui::Context) -> (UnboundedSender<Cmd>, mpsc::Receiver<Ev>) {
+pub fn spawn(ctx: egui::Context, hub: Arc<Hub>) -> (UnboundedSender<Cmd>, mpsc::Receiver<Ev>) {
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (ev_tx, ev_rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -66,12 +83,15 @@ pub fn spawn(ctx: egui::Context) -> (UnboundedSender<Cmd>, mpsc::Receiver<Ev>) {
             .enable_all()
             .build()
             .expect("démarrage de tokio")
-            .block_on(run(cmd_rx, Out(ev_tx, ctx)));
+            .block_on(run(cmd_rx, Out(ev_tx, ctx), hub));
     });
     (cmd_tx, ev_rx)
 }
 
-async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
+async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out, hub: Arc<Hub>) {
+    let (voice, voice_rx) = unbounded_channel();
+    let report = out.clone();
+    tokio::spawn(voice::Manager::run(hub, voice_rx, move |v| report.send(Ev::Voice(v))));
     let http = reqwest::Client::builder()
         .user_agent(concat!("FaultCord/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
@@ -96,6 +116,39 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
                     }
                 }));
             }
+            Cmd::Login { email, password } => {
+                tokio::spawn(async move {
+                    let body = json!({"login": email, "password": password, "undelete": false,
+                                      "login_source": null, "gift_code_sku_id": null});
+                    o.send(match rest.call("POST", "/auth/login", Some(body)).await {
+                        Ok(v) if v["token"].is_string() => Ev::Token(text(&v["token"])),
+                        Ok(v) if v["totp"].as_bool() == Some(false) => Ev::LoginFailed(
+                            "Ce compte utilise une double authentification que FaultCord ne gère pas : passe par le QR code.".into(),
+                        ),
+                        Ok(v) if v["ticket"].is_string() => {
+                            Ev::MfaNeeded { ticket: text(&v["ticket"]), instance: text(&v["login_instance_id"]) }
+                        }
+                        Ok(_) => Ev::LoginFailed("Réponse inattendue de Discord : passe par le QR code.".into()),
+                        Err(e) => Ev::LoginFailed(e),
+                    });
+                });
+            }
+            Cmd::Mfa { ticket, instance, code } => {
+                tokio::spawn(async move {
+                    let body = json!({"code": code, "ticket": ticket, "login_instance_id": instance,
+                                      "login_source": null, "gift_code_sku_id": null});
+                    o.send(match rest.call("POST", "/auth/mfa/totp", Some(body)).await {
+                        Ok(v) if v["token"].is_string() => Ev::Token(text(&v["token"])),
+                        Ok(_) => Ev::LoginFailed("Réponse inattendue de Discord.".into()),
+                        Err(e) => Ev::LoginFailed(e),
+                    });
+                });
+            }
+            Cmd::Voice(c) => {
+                let _ = voice.send(voice::In::Cmd(c));
+            }
+            Cmd::Ring(c) => rest.fire(o, "POST", format!("/channels/{c}/call/ring"), Some(json!({"recipients": null}))),
+            Cmd::StopRinging(c) => rest.fire(o, "POST", format!("/channels/{c}/call/stop-ringing"), Some(json!({}))),
             Cmd::Connect(t) => {
                 if let Some(t) = qr.take() {
                     t.abort();
@@ -105,9 +158,11 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
                 }
                 token = t.clone();
                 let (tx, rx) = unbounded_channel();
-                gateway = Some((tokio::spawn(gateway_loop(t, rx, o)), tx));
+                let _ = voice.send(voice::In::Gateway(tx.clone()));
+                gateway = Some((tokio::spawn(gateway_loop(t, rx, o, voice.clone())), tx));
             }
             Cmd::Logout => {
+                let _ = voice.send(voice::In::Logout);
                 if let Some((g, _)) = gateway.take() {
                     g.abort();
                 }
@@ -214,7 +269,10 @@ impl Rest {
                 return Ok(v);
             }
             if v["captcha_key"].is_array() {
-                return Err("Discord demande un captcha, que FaultCord ne gère pas.".into());
+                return Err("Discord demande un captcha, que FaultCord ne gère pas. Passe par le QR code.".into());
+            }
+            if let Some(m) = first_error(&v["errors"]) {
+                return Err(m);
             }
             return Err(match v["message"].as_str() {
                 Some(m) => format!("{m} ({})", status.as_u16()),
@@ -223,6 +281,14 @@ impl Rest {
         }
         Err("Discord limite les requêtes, réessaie dans un instant.".into())
     }
+}
+
+/// Premier message lisible dans l'arbre d'erreurs de validation de Discord.
+fn first_error(v: &Value) -> Option<String> {
+    if let Some(m) = v["_errors"][0]["message"].as_str() {
+        return Some(m.to_owned());
+    }
+    v.as_object()?.values().find_map(first_error)
 }
 
 /// Connexion par QR code : le mot de passe ne passe jamais par FaultCord.
@@ -298,13 +364,18 @@ enum End {
     AuthFailed,
 }
 
-async fn gateway_loop(token: String, mut rx: UnboundedReceiver<Value>, out: Out) {
+async fn gateway_loop(
+    token: String,
+    mut rx: UnboundedReceiver<Value>,
+    out: Out,
+    voice: UnboundedSender<voice::In>,
+) {
     let mut session = Session::default();
     let mut delay = 1;
     loop {
         out.send(Ev::Status("Connexion…".into()));
         let started = Instant::now();
-        if let End::AuthFailed = gateway_once(&token, &mut session, &mut rx, &out).await {
+        if let End::AuthFailed = gateway_once(&token, &mut session, &mut rx, &out, &voice).await {
             return out.send(Ev::AuthFailed);
         }
         delay = if started.elapsed().as_secs() > 60 { 1 } else { (delay * 2).min(60) };
@@ -318,6 +389,7 @@ async fn gateway_once(
     s: &mut Session,
     rx: &mut UnboundedReceiver<Value>,
     out: &Out,
+    voice: &UnboundedSender<voice::In>,
 ) -> End {
     let url = if s.id.is_empty() { GATEWAY.into() } else { format!("{}/?v=9&encoding=json", s.url) };
     // Le READY d'un compte avec beaucoup de serveurs pèse plusieurs Mo.
@@ -405,6 +477,12 @@ async fn gateway_once(
                     out.send(Ev::Status(String::new()));
                 }
                 let mut v = v;
+                if t == "READY" {
+                    let d = json!({"user": {"id": v["d"]["user"]["id"]}, "session_id": s.id});
+                    let _ = voice.send(voice::In::Dispatch(t.clone(), d));
+                } else if t.starts_with("VOICE_S") || t.starts_with("STREAM_") {
+                    let _ = voice.send(voice::In::Dispatch(t.clone(), v["d"].clone()));
+                }
                 out.send(Ev::Dispatch(t, v["d"].take()));
                 continue;
             }
@@ -424,7 +502,7 @@ mod tests {
     #[test]
     #[ignore]
     fn discord_gives_a_qr_code() {
-        let (tx, rx) = spawn(egui::Context::default());
+        let (tx, rx) = spawn(egui::Context::default(), Hub::new(Default::default(), voice::Config::load(None)));
         tx.send(Cmd::StartQr).ok().unwrap();
         match rx.recv_timeout(Duration::from_secs(60)).unwrap() {
             Ev::Qr(u) => assert!(u.len() > "https://discord.com/ra/".len()),
@@ -433,11 +511,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn validation_errors_are_readable() {
+        let v = json!({"login": {"_errors": [{"code": "X", "message": "Identifiants invalides"}]}});
+        assert_eq!(first_error(&v).as_deref(), Some("Identifiants invalides"));
+        assert_eq!(first_error(&Value::Null), None);
+    }
+
     /// Un jeton bidon doit être refusé proprement par la vraie gateway.
     #[test]
     #[ignore]
     fn bad_token_is_rejected() {
-        let (tx, rx) = spawn(egui::Context::default());
+        let (tx, rx) = spawn(egui::Context::default(), Hub::new(Default::default(), voice::Config::load(None)));
         tx.send(Cmd::Connect("invalide".into())).ok().unwrap();
         loop {
             match rx.recv_timeout(Duration::from_secs(30)).unwrap() {

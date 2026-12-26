@@ -7,8 +7,9 @@ pub const GUILD: Id = 2000 << 22;
 pub const STAFF_ROLE: Id = 2001 << 22;
 pub const GENERAL: Id = 3001 << 22;
 pub const STAFF: Id = 3003 << 22;
-const LEA: Id = 1001 << 22;
-const TOM: Id = 1002 << 22;
+pub const VOICE: Id = 3004 << 22;
+pub const LEA: Id = 1001 << 22;
+pub const TOM: Id = 1002 << 22;
 
 /// Identifiant daté du 26 décembre 2026, minute `m`.
 fn mid(m: u64) -> String {
@@ -35,7 +36,10 @@ pub fn ready() -> Value {
             "id": g, "name": "Serveur démo", "owner_id": LEA.to_string(),
             "roles": [{"id": g, "name": "@everyone", "permissions": "1024"},
                       {"id": STAFF_ROLE.to_string(), "name": "Modération", "permissions": "0"}],
-            "members": [{"user": {"id": ME.to_string()}, "roles": []}],
+            "members": [{"user": {"id": ME.to_string()}, "roles": []}, {"user": lea()}, {"user": tom()}],
+            "voice_states": [
+                {"user_id": LEA.to_string(), "channel_id": VOICE.to_string(), "self_video": true},
+                {"user_id": TOM.to_string(), "channel_id": VOICE.to_string(), "self_mute": true, "self_stream": true}],
             "channels": [
                 {"id": (3000u64 << 22).to_string(), "type": 4, "name": "Salons textuels", "position": 0},
                 {"id": GENERAL.to_string(), "type": 0, "name": "général", "topic": "On parle de tout", "position": 0, "parent_id": (3000u64 << 22).to_string()},
@@ -43,7 +47,7 @@ pub fn ready() -> Value {
                 {"id": STAFF.to_string(), "type": 0, "name": "modération", "topic": "Réservé au staff", "position": 2, "parent_id": (3000u64 << 22).to_string(), "last_message_id": mid(3),
                  "permission_overwrites": [{"id": g, "type": 0, "allow": "0", "deny": "1024"},
                                            {"id": STAFF_ROLE.to_string(), "type": 0, "allow": "1024", "deny": "0"}]},
-                {"id": (3004u64 << 22).to_string(), "type": 2, "name": "Vocal", "position": 3, "parent_id": (3000u64 << 22).to_string()}
+                {"id": VOICE.to_string(), "type": 2, "name": "Vocal", "position": 3, "parent_id": (3000u64 << 22).to_string()}
             ]
         }],
         "private_channels": [{"id": (4000u64 << 22).to_string(), "type": 1, "recipients": [lea()]}]

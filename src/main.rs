@@ -5,6 +5,7 @@ mod net;
 mod plugins;
 mod store;
 mod ui;
+mod voice;
 
 use eframe::egui;
 
