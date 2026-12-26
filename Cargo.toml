@@ -1,0 +1,30 @@
+[package]
+name = "faultcord"
+version = "0.1.0"
+edition = "2021"
+description = "Client Discord natif en Rust, sans Electron, avec extensions intégrées"
+
+[[bin]]
+name = "FaultCord"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
+egui_extras = { version = "0.32", features = ["http", "image", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", features = ["json"] }
+serde_json = "1"
+keyring = { version = "3", features = ["windows-native"] }
+rsa = { version = "0.9", features = ["sha2"] }
+rand = "0.8"
+base64 = "0.22"
+qrcode = { version = "0.14", default-features = false }
+chrono = "0.4"
+dirs = "6"
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -1,0 +1,450 @@
+//! Réseau : tourne sur son propre thread et dialogue avec l'interface par canaux.
+use crate::{model::*, plugins::Outgoing};
+use base64::{engine::general_purpose as b64, Engine};
+use eframe::egui;
+use futures_util::{SinkExt, StreamExt};
+use rsa::{pkcs8::EncodePublicKey, sha2::Sha256, Oaep, RsaPrivateKey};
+use serde_json::{json, Value};
+use std::{sync::mpsc, time::Duration};
+use tokio::{
+    sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+    task::JoinHandle,
+    time::{interval_at, sleep, timeout, Instant},
+};
+use tokio_tungstenite::{
+    connect_async, connect_async_with_config,
+    tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig, Message as Ws},
+};
+
+const API: &str = "https://discord.com/api/v9";
+const GATEWAY: &str = "wss://gateway.discord.gg/?v=9&encoding=json";
+const REMOTE_AUTH: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
+
+pub enum Cmd {
+    StartQr,
+    Connect(String),
+    Logout,
+    Subscribe(Id),
+    History { channel: Id, before: Option<Id> },
+    Send { guild: Id, channel: Id, msg: Outgoing },
+    Edit { channel: Id, message: Id, content: String },
+    Delete { channel: Id, message: Id },
+    Ack { channel: Id, message: Id },
+    Typing(Id),
+}
+
+pub enum Ev {
+    /// Lien à afficher en QR code, à scanner avec l'application mobile.
+    Qr(String),
+    QrScanned,
+    QrFailed(String),
+    Token(String),
+    Dispatch(String, Value),
+    Status(String),
+    AuthFailed,
+    History { channel: Id, before: Option<Id>, msgs: Vec<Value> },
+    HistoryFailed { channel: Id, error: String },
+    SendFailed { channel: Id, content: String, error: String },
+    Error(String),
+}
+
+#[derive(Clone)]
+struct Out(mpsc::Sender<Ev>, egui::Context);
+impl Out {
+    fn send(&self, e: Ev) {
+        let _ = self.0.send(e);
+        self.1.request_repaint();
+    }
+}
+
+pub fn spawn(ctx: egui::Context) -> (UnboundedSender<Cmd>, mpsc::Receiver<Ev>) {
+    let (cmd_tx, cmd_rx) = unbounded_channel();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("démarrage de tokio")
+            .block_on(run(cmd_rx, Out(ev_tx, ctx)));
+    });
+    (cmd_tx, ev_rx)
+}
+
+async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
+    let http = reqwest::Client::builder()
+        .user_agent(concat!("FaultCord/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client HTTP");
+    let mut token = String::new();
+    let mut qr: Option<JoinHandle<()>> = None;
+    let mut gateway: Option<(JoinHandle<()>, UnboundedSender<Value>)> = None;
+
+    while let Some(cmd) = rx.recv().await {
+        let rest = Rest { http: http.clone(), token: token.clone() };
+        let o = out.clone();
+        match cmd {
+            Cmd::StartQr => {
+                if let Some(t) = qr.take() {
+                    t.abort();
+                }
+                qr = Some(tokio::spawn(async move {
+                    match remote_auth(&rest, &o).await {
+                        Ok(t) => o.send(Ev::Token(t)),
+                        Err(e) => o.send(Ev::QrFailed(e)),
+                    }
+                }));
+            }
+            Cmd::Connect(t) => {
+                if let Some(t) = qr.take() {
+                    t.abort();
+                }
+                if let Some((g, _)) = gateway.take() {
+                    g.abort();
+                }
+                token = t.clone();
+                let (tx, rx) = unbounded_channel();
+                gateway = Some((tokio::spawn(gateway_loop(t, rx, o)), tx));
+            }
+            Cmd::Logout => {
+                if let Some((g, _)) = gateway.take() {
+                    g.abort();
+                }
+                token.clear();
+            }
+            Cmd::Subscribe(guild) => {
+                // Sans cet abonnement, les gros serveurs n'envoient pas leurs messages.
+                if let Some((_, tx)) = &gateway {
+                    let _ = tx.send(json!({"op": 14, "d": {"guild_id": guild.to_string(),
+                        "typing": true, "activities": false, "threads": false}}));
+                }
+            }
+            Cmd::History { channel, before } => {
+                tokio::spawn(async move {
+                    let mut path = format!("/channels/{channel}/messages?limit=50");
+                    if let Some(b) = before {
+                        path += &format!("&before={b}");
+                    }
+                    match rest.call("GET", &path, None).await {
+                        Ok(v) => o.send(Ev::History { channel, before, msgs: list(&v).to_vec() }),
+                        Err(error) => o.send(Ev::HistoryFailed { channel, error }),
+                    }
+                });
+            }
+            Cmd::Send { guild, channel, msg } => {
+                tokio::spawn(async move {
+                    let nonce = (chrono::Utc::now().timestamp_millis() - 1_420_070_400_000) << 22;
+                    let mut body = json!({"content": msg.content, "nonce": nonce.to_string(), "tts": false});
+                    if let Some(r) = msg.reply_to {
+                        body["message_reference"] =
+                            json!({"channel_id": channel.to_string(), "message_id": r.to_string()});
+                        if guild != 0 {
+                            body["message_reference"]["guild_id"] = json!(guild.to_string());
+                        }
+                        body["allowed_mentions"] =
+                            json!({"parse": ["users", "roles", "everyone"], "replied_user": msg.ping_reply});
+                    }
+                    if let Err(error) =
+                        rest.call("POST", &format!("/channels/{channel}/messages"), Some(body)).await
+                    {
+                        o.send(Ev::SendFailed { channel, content: msg.content, error });
+                    }
+                });
+            }
+            Cmd::Edit { channel, message, content } => rest.fire(
+                o,
+                "PATCH",
+                format!("/channels/{channel}/messages/{message}"),
+                Some(json!({ "content": content })),
+            ),
+            Cmd::Delete { channel, message } => {
+                rest.fire(o, "DELETE", format!("/channels/{channel}/messages/{message}"), None)
+            }
+            Cmd::Ack { channel, message } => rest.fire(
+                o,
+                "POST",
+                format!("/channels/{channel}/messages/{message}/ack"),
+                Some(json!({"token": null})),
+            ),
+            Cmd::Typing(channel) => {
+                tokio::spawn(async move {
+                    // Sans importance si ça échoue.
+                    let _ = rest.call("POST", &format!("/channels/{channel}/typing"), None).await;
+                });
+            }
+        }
+    }
+}
+
+struct Rest {
+    http: reqwest::Client,
+    token: String,
+}
+impl Rest {
+    fn fire(self, out: Out, method: &'static str, path: String, body: Option<Value>) {
+        tokio::spawn(async move {
+            if let Err(e) = self.call(method, &path, body).await {
+                out.send(Ev::Error(e));
+            }
+        });
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+        for _ in 0..3 {
+            let mut req =
+                self.http.request(method.parse().expect("méthode HTTP"), format!("{API}{path}"));
+            if !self.token.is_empty() {
+                req = req.header("Authorization", &self.token);
+            }
+            req = match &body {
+                Some(b) => req.json(b),
+                None if method == "POST" => req.header("Content-Length", "0"),
+                None => req,
+            };
+            let res = req.send().await.map_err(|e| format!("Réseau : {}", e.without_url()))?;
+            let status = res.status();
+            let v: Value = res.json().await.unwrap_or_default();
+            if status.as_u16() == 429 {
+                let wait = v["retry_after"].as_f64().unwrap_or(2.0).clamp(0.1, 60.0);
+                sleep(Duration::from_secs_f64(wait)).await;
+                continue;
+            }
+            if status.is_success() {
+                return Ok(v);
+            }
+            if v["captcha_key"].is_array() {
+                return Err("Discord demande un captcha, que FaultCord ne gère pas.".into());
+            }
+            return Err(match v["message"].as_str() {
+                Some(m) => format!("{m} ({})", status.as_u16()),
+                None => format!("Erreur Discord {}", status.as_u16()),
+            });
+        }
+        Err("Discord limite les requêtes, réessaie dans un instant.".into())
+    }
+}
+
+/// Connexion par QR code : le mot de passe ne passe jamais par FaultCord.
+async fn remote_auth(rest: &Rest, out: &Out) -> Result<String, String> {
+    fn err(e: impl std::fmt::Display) -> String {
+        format!("Connexion par QR impossible : {e}")
+    }
+    let key = tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    let public = key.to_public_key().to_public_key_der().map_err(err)?;
+    let decrypt = |s: &str| -> Result<Vec<u8>, String> {
+        key.decrypt(Oaep::new::<Sha256>(), &b64::STANDARD.decode(s).map_err(err)?).map_err(err)
+    };
+
+    let mut req = REMOTE_AUTH.into_client_request().map_err(err)?;
+    // Ce serveur refuse les connexions sans origine.
+    req.headers_mut().insert("Origin", "https://discord.com".parse().map_err(err)?);
+    let (mut ws, _) = connect_async(req).await.map_err(err)?;
+    let mut beat = interval_at(Instant::now() + Duration::from_secs(40), Duration::from_secs(40));
+    loop {
+        let msg = tokio::select! {
+            _ = beat.tick() => {
+                ws.send(Ws::text(r#"{"op":"heartbeat"}"#)).await.map_err(err)?;
+                continue;
+            }
+            m = ws.next() => m,
+        };
+        let v: Value = match msg {
+            Some(Ok(Ws::Text(t))) => serde_json::from_str(&t).map_err(err)?,
+            Some(Ok(Ws::Close(_))) | None => return Err("Le QR code a expiré.".into()),
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => return Err(err(e)),
+        };
+        match v["op"].as_str().unwrap_or_default() {
+            "hello" => {
+                let ms = v["heartbeat_interval"].as_u64().unwrap_or(40_000).max(1000);
+                let d = Duration::from_millis(ms);
+                beat = interval_at(Instant::now() + d, d);
+                let init = json!({"op": "init", "encoded_public_key": b64::STANDARD.encode(public.as_bytes())});
+                ws.send(Ws::text(init.to_string())).await.map_err(err)?;
+            }
+            "nonce_proof" => {
+                let nonce = decrypt(&text(&v["encrypted_nonce"]))?;
+                let proof = json!({"op": "nonce_proof", "nonce": b64::URL_SAFE_NO_PAD.encode(nonce)});
+                ws.send(Ws::text(proof.to_string())).await.map_err(err)?;
+            }
+            "pending_remote_init" => {
+                out.send(Ev::Qr(format!("https://discord.com/ra/{}", text(&v["fingerprint"]))));
+            }
+            "pending_ticket" => out.send(Ev::QrScanned),
+            "pending_login" => {
+                let r = rest
+                    .call("POST", "/users/@me/remote-auth/login", Some(json!({"ticket": v["ticket"]})))
+                    .await?;
+                return String::from_utf8(decrypt(&text(&r["encrypted_token"]))?).map_err(err);
+            }
+            "cancel" => return Err("Connexion annulée sur le téléphone.".into()),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    id: String,
+    url: String,
+    seq: Option<u64>,
+}
+enum End {
+    Retry,
+    AuthFailed,
+}
+
+async fn gateway_loop(token: String, mut rx: UnboundedReceiver<Value>, out: Out) {
+    let mut session = Session::default();
+    let mut delay = 1;
+    loop {
+        out.send(Ev::Status("Connexion…".into()));
+        let started = Instant::now();
+        if let End::AuthFailed = gateway_once(&token, &mut session, &mut rx, &out).await {
+            return out.send(Ev::AuthFailed);
+        }
+        delay = if started.elapsed().as_secs() > 60 { 1 } else { (delay * 2).min(60) };
+        out.send(Ev::Status("Connexion perdue, nouvelle tentative…".into()));
+        sleep(Duration::from_secs(delay)).await;
+    }
+}
+
+async fn gateway_once(
+    token: &str,
+    s: &mut Session,
+    rx: &mut UnboundedReceiver<Value>,
+    out: &Out,
+) -> End {
+    let url = if s.id.is_empty() { GATEWAY.into() } else { format!("{}/?v=9&encoding=json", s.url) };
+    // Le READY d'un compte avec beaucoup de serveurs pèse plusieurs Mo.
+    let cfg = WebSocketConfig::default().max_message_size(None).max_frame_size(None);
+    let connect = connect_async_with_config(url, Some(cfg), false);
+    let Ok(Ok((mut ws, _))) = timeout(Duration::from_secs(20), connect).await else {
+        *s = Session::default();
+        return End::Retry;
+    };
+    let mut beat = interval_at(Instant::now() + Duration::from_secs(41), Duration::from_secs(41));
+    let mut acked = true;
+    loop {
+        let msg = tokio::select! {
+            _ = beat.tick() => {
+                // Pas de réponse au battement précédent : connexion morte.
+                if !acked || ws.send(Ws::text(json!({"op": 1, "d": s.seq}).to_string())).await.is_err() {
+                    return End::Retry;
+                }
+                acked = false;
+                continue;
+            }
+            Some(v) = rx.recv() => {
+                if ws.send(Ws::text(v.to_string())).await.is_err() {
+                    return End::Retry;
+                }
+                continue;
+            }
+            m = ws.next() => m,
+        };
+        let v: Value = match msg {
+            Some(Ok(Ws::Text(t))) => match serde_json::from_str(&t) {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            Some(Ok(Ws::Close(frame))) => {
+                match frame.map(|f| u16::from(f.code)) {
+                    Some(4004) => return End::AuthFailed,
+                    Some(4007 | 4009) => *s = Session::default(),
+                    _ => {}
+                }
+                return End::Retry;
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(_)) | None => return End::Retry,
+        };
+        if let Some(n) = v["s"].as_u64() {
+            s.seq = Some(n);
+        }
+        let reply = match v["op"].as_u64() {
+            Some(10) => {
+                let ms = v["d"]["heartbeat_interval"].as_u64().unwrap_or(41_250).max(1000);
+                beat = interval_at(
+                    Instant::now() + Duration::from_millis((ms as f64 * rand::random::<f64>()) as u64),
+                    Duration::from_millis(ms),
+                );
+                if s.id.is_empty() {
+                    json!({"op": 2, "d": {"token": token, "capabilities": 0, "compress": false,
+                        "properties": {"os": std::env::consts::OS, "browser": "FaultCord", "device": "FaultCord"}}})
+                } else {
+                    json!({"op": 6, "d": {"token": token, "session_id": s.id, "seq": s.seq}})
+                }
+            }
+            Some(1) => json!({"op": 1, "d": s.seq}),
+            Some(11) => {
+                acked = true;
+                continue;
+            }
+            Some(7) => return End::Retry,
+            Some(9) => {
+                if v["d"].as_bool() != Some(true) {
+                    *s = Session::default();
+                }
+                return End::Retry;
+            }
+            Some(0) => {
+                let t = text(&v["t"]);
+                if t == "READY" {
+                    s.id = text(&v["d"]["session_id"]);
+                    s.url = text(&v["d"]["resume_gateway_url"]);
+                    if s.url.is_empty() {
+                        s.url = "wss://gateway.discord.gg".into();
+                    }
+                }
+                if t == "READY" || t == "RESUMED" {
+                    out.send(Ev::Status(String::new()));
+                }
+                let mut v = v;
+                out.send(Ev::Dispatch(t, v["d"].take()));
+                continue;
+            }
+            _ => continue,
+        };
+        if ws.send(Ws::text(reply.to_string())).await.is_err() {
+            return End::Retry;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Contacte réellement Discord : `cargo test -- --ignored`
+    #[test]
+    #[ignore]
+    fn discord_gives_a_qr_code() {
+        let (tx, rx) = spawn(egui::Context::default());
+        tx.send(Cmd::StartQr).ok().unwrap();
+        match rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+            Ev::Qr(u) => assert!(u.len() > "https://discord.com/ra/".len()),
+            Ev::QrFailed(e) => panic!("{e}"),
+            _ => panic!("événement inattendu"),
+        }
+    }
+
+    /// Un jeton bidon doit être refusé proprement par la vraie gateway.
+    #[test]
+    #[ignore]
+    fn bad_token_is_rejected() {
+        let (tx, rx) = spawn(egui::Context::default());
+        tx.send(Cmd::Connect("invalide".into())).ok().unwrap();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Ev::AuthFailed => break,
+                Ev::Status(s) => assert!(!s.contains("perdue"), "{s}"),
+                _ => {}
+            }
+        }
+    }
+}
